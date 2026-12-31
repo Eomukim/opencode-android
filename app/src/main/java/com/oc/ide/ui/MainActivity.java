@@ -24,6 +24,7 @@ import java.util.List;
 import com.oc.ide.bridge.AndroidBridge;
 import com.oc.ide.core.CoreRuntimeState;
 import com.oc.ide.core.CoreServiceLauncher;
+import com.oc.ide.nanbeige.NanbeigeServer;
 import com.oc.ide.nanbeige.NanbeigeSetupView;
 import com.oc.ide.oauth.OAuthManager;
 import com.oc.ide.runtime.RuntimeManager;
@@ -73,6 +74,39 @@ public class MainActivity extends Activity
     private FrameLayout rootLayout;
     private NanbeigeSetupView nanbeigeSetup;
     private boolean coreStarted = false;
+    private boolean gateServerPhase = false;
+
+    /** Polls NanbeigeServer while the startup gate waits for llama-server /health. */
+    private final Runnable gatePoll = new Runnable() {
+        @Override
+        public void run() {
+            if (nanbeigeSetup == null || !gateServerPhase) {
+                return;
+            }
+            if (NanbeigeServer.ready) {
+                gateServerPhase = false;
+                NanbeigeSetupView gate = nanbeigeSetup;
+                nanbeigeSetup = null;
+                gate.dismiss();
+                beginCoreStartup();
+                return;
+            }
+            String st = NanbeigeServer.status;
+            if (NanbeigeServer.STATUS_ERROR.equals(st)
+                    || NanbeigeServer.STATUS_EXITED.equals(st)
+                    || NanbeigeServer.STATUS_NO_MODEL.equals(st)
+                    || NanbeigeServer.STATUS_STOPPED.equals(st)) {
+                String err = NanbeigeServer.lastError != null
+                        ? NanbeigeServer.lastError
+                        : ("llama-server 상태: " + st);
+                String tail = NanbeigeServer.tailLog(30);
+                nanbeigeSetup.showServerError(err, tail);
+                return;
+            }
+            nanbeigeSetup.updateLoading(st, NanbeigeServer.lastLogLine);
+            handler.postDelayed(this, 400);
+        }
+    };
 
     private boolean appLoaded = false;
     private volatile boolean uiReadySignaled = false;
@@ -183,38 +217,65 @@ public class MainActivity extends Activity
         splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
         handleUpdateNotificationIntent(getIntent());
 
-        // NBCode: if the fixed Nanbeige GGUF is already present (exact byte length),
-        // or the user chose cloud-only mode, launch straight into OpenCode.
-        // Otherwise show the minimal native setup screen before starting the core.
-        if (NanbeigeSetupView.needsSetup(this)) {
-            showNanbeigeSetup();
-        } else {
-            beginCoreStartup();
-        }
+        // NBCode strict gate: the app only enters OpenCode when the exact-size Nanbeige
+        // GGUF exists AND llama-server answers /health with HTTP 200 OK. There is no bypass.
+        showNanbeigeGate();
     }
 
-    private void showNanbeigeSetup() {
+    private void showNanbeigeGate() {
         nanbeigeSetup = new NanbeigeSetupView(this, new NanbeigeSetupView.Listener() {
             @Override
             public void onModelReady(java.io.File model) {
-                onNanbeigeSetupFinished();
+                startGateServerPhase();
             }
 
             @Override
-            public void onSkip() {
-                onNanbeigeSetupFinished();
+            public void onRetryServer() {
+                retryGateServer();
             }
         });
         rootLayout.addView(nanbeigeSetup.view(), ViewParams.full());
         rootLayout.bringChildToFront(nanbeigeSetup.view());
+        nanbeigeSetup.begin();
     }
 
-    private void onNanbeigeSetupFinished() {
-        if (nanbeigeSetup != null) {
-            nanbeigeSetup.dismiss();
-            nanbeigeSetup = null;
+    /** Model file is present: start llama-server (service) and wait for /health 200 OK. */
+    private void startGateServerPhase() {
+        if (nanbeigeSetup == null) {
+            return;
         }
-        beginCoreStartup();
+        gateServerPhase = true;
+        nanbeigeSetup.showLoading();
+        try {
+            CoreServiceLauncher.start(this);
+        } catch (Exception e) {
+            gateServerPhase = false;
+            nanbeigeSetup.showServerError("코어 서비스를 시작할 수 없습니다: "
+                    + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), "");
+            return;
+        }
+        handler.removeCallbacks(gatePoll);
+        handler.postDelayed(gatePoll, 400);
+    }
+
+    private void retryGateServer() {
+        if (nanbeigeSetup == null) {
+            return;
+        }
+        gateServerPhase = true;
+        NanbeigeServer.resetState();
+        NanbeigeServer.status = NanbeigeServer.STATUS_STARTING;
+        nanbeigeSetup.showLoading();
+        try {
+            CoreServiceLauncher.restartLlama(this);
+        } catch (Exception e) {
+            gateServerPhase = false;
+            nanbeigeSetup.showServerError("llama-server를 다시 시작할 수 없습니다: "
+                    + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), "");
+            return;
+        }
+        handler.removeCallbacks(gatePoll);
+        handler.postDelayed(gatePoll, 400);
     }
 
     private void beginCoreStartup() {
@@ -387,6 +448,8 @@ public class MainActivity extends Activity
             androidBridge.setCoreOriginActive(false);
             androidBridge.setActivity(null);
         }
+        gateServerPhase = false;
+        handler.removeCallbacks(gatePoll);
         if (nanbeigeSetup != null) {
             nanbeigeSetup.dispose();
             nanbeigeSetup = null;
@@ -432,6 +495,7 @@ public class MainActivity extends Activity
         super.onStop();
         activityResumed = false;
         handler.removeCallbacks(pollServer);
+        handler.removeCallbacks(gatePoll);
         com.oc.ide.core.WakeLockHolder.onUiBackgrounded();
         com.oc.ide.theme.LauncherIconSwitcher.onAppBackgrounded(this);
         if (webViewHost != null && uiReadySignaled) {
@@ -451,6 +515,10 @@ public class MainActivity extends Activity
         }
         if (nanbeigeSetup != null) {
             nanbeigeSetup.onHostResume();
+            if (gateServerPhase) {
+                handler.removeCallbacks(gatePoll);
+                handler.postDelayed(gatePoll, 200);
+            }
         }
         applyHighRefreshRate();
         if (webViewHost != null) {

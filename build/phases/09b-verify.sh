@@ -16,11 +16,13 @@ required = [
     "resources.arsc",
     "assets/runtime/bin/opencode",
     "assets/runtime/bin/opencode-pty",
+    "assets/runtime/bin/llama-server",
     "assets/runtime/bin/rish",
     "assets/runtime/bin/rish_shizuku.dex",
     "assets/runtime/bin/xdg-open",
     "assets/runtime/certs/ca-certificates.crt",
     "assets/runtime/seed/AGENTS.md",
+    "assets/runtime/seed/nanbeige_chat_template.jinja",
     "assets/runtime/manifest.json",
     "assets/web/__oc_android_boot.js",
     "assets/web/__oc_plugins_catalog.json",
@@ -78,6 +80,17 @@ with zipfile.ZipFile(apk, "r") as z:
     if pty_sha != manifest["files"].get("bin/opencode-pty"):
         sys.exit("[verify] FAIL bin/opencode-pty sha256 mismatch in manifest.json")
     print("[verify] Pure Bionic ARM64 bin/opencode-pty ok (%d bytes, sha256=%s...)" % (len(pty_bytes), pty_sha[:16]))
+
+    # 3b. Verify bundled Pure Bionic ARM64 llama-server (llama.cpp v1.2.0, Nanbeige support)
+    llama_bytes = z.read("assets/runtime/bin/llama-server")
+    llama_sha = hashlib.sha256(llama_bytes).hexdigest()
+    if llama_bytes[:4] != b"\x7fELF" or llama_bytes[4] != 2 or llama_bytes[18] != 0xb7:
+        sys.exit("[verify] FAIL bin/llama-server is not ELF64 AArch64")
+    if llama_sha != manifest["files"].get("bin/llama-server"):
+        sys.exit("[verify] FAIL bin/llama-server sha256 mismatch in manifest.json")
+    if b"/system/bin/linker64" not in llama_bytes[:4096]:
+        sys.exit("[verify] FAIL bin/llama-server is not a Bionic binary")
+    print("[verify] Pure Bionic ARM64 bin/llama-server ok (%d bytes, sha256=%s...)" % (len(llama_bytes), llama_sha[:16]))
 
     # 4. Verify zero CRLF shebangs in packaged Android runtime & userspace shell scripts
     crlf_scripts = []

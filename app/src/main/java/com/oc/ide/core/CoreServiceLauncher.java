@@ -20,6 +20,17 @@ public final class CoreServiceLauncher {
         }
     }
 
+    /** Asks the running service to stop and relaunch only llama-server (gate retry). */
+    public static void restartLlama(Context context) {
+        Intent intent = new Intent(context, CoreServerService.class);
+        intent.setAction(CoreServerService.ACTION_RESTART_LLAMA);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(intent);
+        } else {
+            context.startService(intent);
+        }
+    }
+
     public static void stop(Context context) {
         try {
             context.stopService(new Intent(context, CoreServerService.class));

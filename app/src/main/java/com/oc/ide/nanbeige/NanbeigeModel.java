@@ -1,7 +1,6 @@
 package com.oc.ide.nanbeige;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Environment;
@@ -35,11 +34,12 @@ public final class NanbeigeModel {
     public static final String PROVIDER_ID = "nbcode-local";
     public static final String MODEL_ID = "nanbeige4.3-3b-uncensored";
     public static final String MODEL_REF = PROVIDER_ID + "/" + MODEL_ID;
+    public static final String DISPLAY_NAME = "Nanbeige4.3-3B-Uncensored";
+    /** Bundled OpenCode v2.7.0 provider package for OpenAI-compatible endpoints. */
+    public static final String PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible";
     public static final String LOCAL_API_KEY = "nbcode-local";
     public static final int LOCAL_CONTEXT = 8192;
-
-    private static final String PREFS = "nbcode_setup";
-    private static final String KEY_SKIPPED = "skip_local_model_v1";
+    public static final int LOCAL_MAX_OUTPUT = 4096;
 
     private NanbeigeModel() {
     }
@@ -134,23 +134,6 @@ public final class NanbeigeModel {
             return publicOperitModelFile();
         }
         return appModelFile(context);
-    }
-
-    public static boolean isSkipped(Context context) {
-        try {
-            SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            return prefs.getBoolean(KEY_SKIPPED, false);
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    public static void setSkipped(Context context, boolean skipped) {
-        try {
-            SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            prefs.edit().putBoolean(KEY_SKIPPED, skipped).apply();
-        } catch (Throwable ignored) {
-        }
     }
 
     /** Decimal units (1 GB = 1,000,000,000 bytes) to match Hugging Face file listings. */

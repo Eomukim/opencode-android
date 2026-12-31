@@ -168,8 +168,7 @@ public final class OnboardingSeeder {
                 skillPaths.put(skillsDirPath);
                 dirty = true;
             }
-            boolean localModelPresent = com.oc.ide.nanbeige.NanbeigeModel.findReadyModel(appContext) != null;
-            if (ensureLocalNanbeigeProvider(root, localModelPresent)) {
+            if (ensureLocalNanbeigeProvider(root)) {
                 dirty = true;
             }
             if (dirty || !cfgFile.isFile()) {
@@ -182,56 +181,100 @@ public final class OnboardingSeeder {
 
     /**
      * Registers (and keeps up to date) the local OpenAI-compatible provider pointing at the
-     * bundled llama-server (http://127.0.0.1:8080/v1) with the fixed Nanbeige model, and sets it
-     * as OpenCode's default model when the GGUF is present and the user has not chosen another.
-     * Other providers/settings are never touched.
+     * bundled llama-server (http://127.0.0.1:8080/v1) with the fixed Nanbeige model, makes it
+     * OpenCode's ONLY visible provider/model, and migrates an r1 opencode.json automatically.
+     *
+     * r1 wrote the deprecated "provider" block with options.chunkTimeout=false. OpenCode v2.7.0
+     * validates the legacy ProviderConfig.chunkTimeout as a number >= 0 (only timeout and
+     * headerTimeout accept false), so the whole nbcode-local entry failed validation and was
+     * silently dropped - which is why Nanbeige never appeared in the model selector.
+     * r2 writes the v2.7.0 "providers" format (Config.ProviderEncoded), whose settings schema
+     * accepts false for timeout/headerTimeout/chunkTimeout, removes the stale legacy entry,
+     * sets "enabled_providers": ["nbcode-local"] so every cloud provider is denied by policy,
+     * and pins model + small_model to nbcode-local/nanbeige4.3-3b-uncensored.
      */
-    private static boolean ensureLocalNanbeigeProvider(JSONObject root, boolean localModelPresent) {
+    private static boolean ensureLocalNanbeigeProvider(JSONObject root) {
         try {
             boolean dirty = false;
-            JSONObject providers = root.optJSONObject("provider");
+            final String providerId = com.oc.ide.nanbeige.NanbeigeModel.PROVIDER_ID;
+
+            // 1. Drop the stale r1 legacy provider entry (deprecated "provider" key).
+            JSONObject legacy = root.optJSONObject("provider");
+            if (legacy != null && legacy.has(providerId)) {
+                legacy.remove(providerId);
+                if (legacy.length() == 0) {
+                    root.remove("provider");
+                }
+                dirty = true;
+            }
+
+            // 2. Write the v2.7.0 "providers" entry (Config.ProviderEncoded).
+            JSONObject providers = root.optJSONObject("providers");
             if (providers == null) {
                 providers = new JSONObject();
-                root.put("provider", providers);
+                root.put("providers", providers);
                 dirty = true;
             }
             JSONObject fresh = new JSONObject();
-            fresh.put("npm", "@ai-sdk/openai-compatible");
-            fresh.put("name", "NBCode Local (Nanbeige 4.3 3B)");
-            JSONObject options = new JSONObject();
-            options.put("baseURL", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_BASE_URL);
-            options.put("apiKey", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_API_KEY);
+            fresh.put("name", "NBCode Local (Nanbeige4.3-3B-Uncensored)");
+            fresh.put("package", com.oc.ide.nanbeige.NanbeigeModel.PROVIDER_PACKAGE);
+            JSONObject settings = new JSONObject();
+            settings.put("baseURL", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_BASE_URL);
+            settings.put("apiKey", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_API_KEY);
             // Local 3B inference can be slow on a phone: never time out a request.
-            options.put("timeout", false);
-            options.put("headerTimeout", false);
-            options.put("chunkTimeout", false);
-            fresh.put("options", options);
+            settings.put("timeout", false);
+            settings.put("headerTimeout", false);
+            settings.put("chunkTimeout", false);
+            fresh.put("settings", settings);
             JSONObject models = new JSONObject();
             JSONObject model = new JSONObject();
-            model.put("name", "Nanbeige4.3-3B-Uncensored Q4_K_M");
-            model.put("tool_call", true);
+            model.put("modelID", com.oc.ide.nanbeige.NanbeigeModel.MODEL_ID);
+            model.put("name", com.oc.ide.nanbeige.NanbeigeModel.DISPLAY_NAME);
+            JSONObject capabilities = new JSONObject();
+            capabilities.put("tools", true);
+            JSONArray capIn = new JSONArray();
+            capIn.put("text");
+            JSONArray capOut = new JSONArray();
+            capOut.put("text");
+            capabilities.put("input", capIn);
+            capabilities.put("output", capOut);
+            model.put("capabilities", capabilities);
             JSONObject limit = new JSONObject();
             limit.put("context", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_CONTEXT);
-            limit.put("output", 4096);
+            limit.put("output", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_MAX_OUTPUT);
             model.put("limit", limit);
             models.put(com.oc.ide.nanbeige.NanbeigeModel.MODEL_ID, model);
             fresh.put("models", models);
 
-            JSONObject existing = providers.optJSONObject(com.oc.ide.nanbeige.NanbeigeModel.PROVIDER_ID);
+            JSONObject existing = providers.optJSONObject(providerId);
             if (existing == null || !existing.toString().equals(fresh.toString())) {
-                providers.put(com.oc.ide.nanbeige.NanbeigeModel.PROVIDER_ID, fresh);
+                providers.put(providerId, fresh);
                 dirty = true;
             }
 
-            String currentModel = root.has("model") && !root.isNull("model")
-                    ? String.valueOf(root.opt("model")).trim() : "";
-            if (localModelPresent && currentModel.isEmpty()) {
-                root.put("model", com.oc.ide.nanbeige.NanbeigeModel.MODEL_REF);
+            // 3. Restrict the model selector to ONLY nbcode-local.
+            JSONArray enabled = new JSONArray();
+            enabled.put(providerId);
+            Object currentEnabled = root.opt("enabled_providers");
+            if (!(currentEnabled instanceof JSONArray)
+                    || !currentEnabled.toString().equals(enabled.toString())) {
+                root.put("enabled_providers", enabled);
                 dirty = true;
-            } else if (!localModelPresent
-                    && com.oc.ide.nanbeige.NanbeigeModel.MODEL_REF.equals(currentModel)) {
-                // Model file was removed and the user skipped local setup: do not force a dead model.
-                root.remove("model");
+            }
+            if (root.has("disabled_providers")) {
+                // disabled_providers rules are applied after enabled_providers and would win.
+                root.remove("disabled_providers");
+                dirty = true;
+            }
+
+            // 4. Pin the default model (and title/small model) to the only allowed provider.
+            String ref = com.oc.ide.nanbeige.NanbeigeModel.MODEL_REF;
+            if (!ref.equals(root.optString("model", ""))) {
+                root.put("model", ref);
+                dirty = true;
+            }
+            if (!ref.equals(root.optString("small_model", ""))) {
+                root.put("small_model", ref);
                 dirty = true;
             }
             return dirty;

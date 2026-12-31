@@ -9,6 +9,7 @@ import com.oc.ide.util.ProcessUtils;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -28,24 +29,45 @@ import java.util.Map;
  * Nanbeige Looped-Transformer support) on 127.0.0.1:8080 when the fixed
  * Nanbeige4.3-3B-Uncensored Q4_K_M model file is present.
  *
- * It never blocks the UI or the OpenCode core: startup happens on a background
- * thread, /health is polled with a bounded timeout, logs stream to
- * files/logs/llama-server.log, and the process is terminated when the
- * foreground CoreServerService stops.
+ * Startup happens on a background thread, /health is polled with a bounded
+ * timeout, and both stdout and stderr (redirectErrorStream) are streamed into
+ * files/logs/llama-server.log plus a static last-line/tail that the startup
+ * gate reads to show live progress or the exact crash/flag error on screen.
+ *
+ * A {@link Listener} is notified on the worker thread only after
+ * GET http://127.0.0.1:8080/health answered HTTP 200 OK with status "ok".
  */
 public final class NanbeigeServer {
 
     private static final String TAG = "NanbeigeServer";
     private static final long HEALTH_TIMEOUT_MS = 240000L;
     private static final long HEALTH_POLL_MS = 600L;
-    private static final int RING_LINES = 160;
+    private static final int RING_LINES = 200;
+
+    public static final String STATUS_IDLE = "idle";
+    public static final String STATUS_STARTING = "starting";
+    public static final String STATUS_LOADING = "loading";
+    public static final String STATUS_READY = "ready";
+    public static final String STATUS_EXITED = "exited";
+    public static final String STATUS_ERROR = "error";
+    public static final String STATUS_NO_MODEL = "no_model";
+    public static final String STATUS_STOPPED = "stopped";
+
+    public interface Listener {
+        /** Called once on a background thread after /health returns 200 OK. */
+        void onReady();
+    }
 
     public static volatile boolean ready = false;
-    public static volatile String status = "idle";
+    public static volatile String status = STATUS_IDLE;
     public static volatile String lastError = null;
+    /** Last non-empty line written by llama-server (stdout+stderr), for the gate UI. */
+    public static volatile String lastLogLine = "";
+    private static volatile File logFile = null;
 
     private final Context appContext;
     private final RuntimeManager runtime;
+    private final Listener listener;
     private volatile boolean stopping = false;
     private volatile Process process;
     private Thread worker;
@@ -54,15 +76,57 @@ public final class NanbeigeServer {
     private final ArrayDeque<String> ring = new ArrayDeque<>();
 
     public NanbeigeServer(Context context, RuntimeManager runtime) {
+        this(context, runtime, null);
+    }
+
+    public NanbeigeServer(Context context, RuntimeManager runtime, Listener listener) {
         this.appContext = context.getApplicationContext();
         this.runtime = runtime;
+        this.listener = listener;
+    }
+
+    /** Resets the static gate state before a fresh start/restart. */
+    public static void resetState() {
+        ready = false;
+        status = STATUS_IDLE;
+        lastError = null;
+        lastLogLine = "";
+    }
+
+    /** Last {@code maxLines} lines of files/logs/llama-server.log (for error display). */
+    public static String tailLog(int maxLines) {
+        File f = logFile;
+        if (f == null || !f.isFile()) {
+            return "";
+        }
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(f), Charset.forName("UTF-8")))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                lines.add(line);
+                if (lines.size() > maxLines) {
+                    lines.remove(0);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lines.size(); i++) {
+            if (i > 0) {
+                sb.append('\n');
+            }
+            sb.append(lines.get(i));
+        }
+        return sb.toString();
     }
 
     public void start() {
         stopping = false;
         ready = false;
-        status = "starting";
+        status = STATUS_STARTING;
         lastError = null;
+        lastLogLine = "";
         worker = new Thread(this::run, "NanbeigeServerThread");
         worker.setDaemon(true);
         worker.start();
@@ -71,10 +135,17 @@ public final class NanbeigeServer {
     public void stop() {
         stopping = true;
         ready = false;
-        status = "stopped";
+        if (STATUS_READY.equals(status) || STATUS_LOADING.equals(status) || STATUS_STARTING.equals(status)) {
+            status = STATUS_STOPPED;
+        }
         destroy(process);
         if (worker != null) {
             worker.interrupt();
+            try {
+                worker.join(2000);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -86,23 +157,25 @@ public final class NanbeigeServer {
         Writer log = openLog();
         try {
             // Ensures assets/runtime (including runtime/bin/llama-server) is
-            // extracted + manifest-verified, and seeds opencode.json. Synchronized
-            // on RuntimeManager, so it is safe to race with CoreProcessSupervisor.
+            // extracted + manifest-verified, and seeds/migrates opencode.json.
+            // Synchronized on RuntimeManager, so it is safe to race with CoreProcessSupervisor.
             runtime.installCore();
+            if (stopping) {
+                return;
+            }
 
             File model = NanbeigeModel.findReadyModel(appContext);
             if (model == null) {
-                status = "no_model";
+                status = STATUS_NO_MODEL;
+                lastError = "모델 파일을 찾을 수 없습니다: " + NanbeigeModel.FILE_NAME
+                        + " (" + NanbeigeModel.EXPECTED_SIZE_TEXT + " bytes)";
                 Log.i(TAG, "Nanbeige model not found; local llama-server stays off");
                 CoreLogWriter.writeLine(log, "model not found; llama-server not started");
                 return;
             }
-            if (stopping) {
-                return;
-            }
             File bin = new File(runtime.getBinDir(), "llama-server");
             if (!bin.isFile()) {
-                status = "error";
+                status = STATUS_ERROR;
                 lastError = "번들된 llama-server 실행 파일이 없습니다: " + bin.getAbsolutePath();
                 CoreLogWriter.writeLine(log, lastError);
                 return;
@@ -142,7 +215,7 @@ public final class NanbeigeServer {
                 Process proc = pb.start();
                 process = proc;
                 startLogStreamer(proc, log);
-                status = "loading";
+                status = STATUS_LOADING;
                 Log.i(TAG, "llama-server launched (attempt " + attempt + "): " + model.getAbsolutePath());
 
                 boolean healthy = waitForHealth(proc);
@@ -153,12 +226,21 @@ public final class NanbeigeServer {
                 }
                 if (healthy) {
                     ready = true;
-                    status = "ready";
+                    status = STATUS_READY;
                     lastError = null;
+                    lastLogLine = "llama-server ready on http://" + NanbeigeModel.LOCAL_HOST + ":"
+                            + NanbeigeModel.LOCAL_PORT;
                     Log.i(TAG, "llama-server ready on http://" + NanbeigeModel.LOCAL_HOST + ":"
                             + NanbeigeModel.LOCAL_PORT);
                     CoreLogWriter.writeLine(log, "llama-server ready on http://"
                             + NanbeigeModel.LOCAL_HOST + ":" + NanbeigeModel.LOCAL_PORT);
+                    if (listener != null) {
+                        try {
+                            listener.onReady();
+                        } catch (Throwable t) {
+                            Log.w(TAG, "ready listener failed: " + t.getMessage());
+                        }
+                    }
                     try {
                         proc.waitFor();
                     } catch (InterruptedException ie) {
@@ -167,9 +249,11 @@ public final class NanbeigeServer {
                     ready = false;
                     if (!stopping) {
                         int code = ProcessUtils.exitCode(proc);
-                        status = "exited";
+                        status = STATUS_EXITED;
+                        String tail = ringTail();
                         lastError = "llama-server가 종료되었습니다 (exit code " + code + ").\n"
-                                + "로그: files/logs/llama-server.log";
+                                + "로그: files/logs/llama-server.log"
+                                + (tail.isEmpty() ? "" : "\n--- llama-server.log tail ---\n" + tail);
                         CoreLogWriter.writeLine(log, lastError);
                         Log.w(TAG, lastError);
                     }
@@ -187,12 +271,13 @@ public final class NanbeigeServer {
                 if (!useBundledTemplate && templateIssue && bundledTemplate != null && bundledTemplate.isFile()) {
                     CoreLogWriter.writeLine(log, "chat template issue detected; retrying with bundled template: "
                             + bundledTemplate.getAbsolutePath());
+                    status = STATUS_STARTING;
                     continue;
                 }
-                status = "error";
+                status = STATUS_ERROR;
                 int code = ProcessUtils.exitCode(proc);
                 lastError = "llama-server가 준비되지 않았습니다"
-                        + (code != -1 ? " (exit code " + code + ")" : " (시간 초과)")
+                        + (code != -1 ? " (exit code " + code + ")" : " (시간 초과 " + (HEALTH_TIMEOUT_MS / 1000) + "초)")
                         + (tail.isEmpty() ? "" : "\n--- llama-server.log tail ---\n" + tail);
                 CoreLogWriter.writeLine(log, lastError);
                 Log.e(TAG, lastError);
@@ -200,8 +285,9 @@ public final class NanbeigeServer {
             }
         } catch (Throwable t) {
             if (!stopping) {
-                status = "error";
-                lastError = t.getClass().getSimpleName() + (t.getMessage() == null ? "" : " · " + t.getMessage());
+                status = STATUS_ERROR;
+                lastError = t.getClass().getSimpleName() + (t.getMessage() == null ? "" : " · " + t.getMessage())
+                        + (lastLogLine.isEmpty() ? "" : "\n--- last log line ---\n" + lastLogLine);
                 CoreLogWriter.writeLine(log, "llama-server start failed: " + lastError);
                 Log.e(TAG, "llama-server start failed", t);
             }
@@ -302,6 +388,10 @@ public final class NanbeigeServer {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     CoreLogWriter.writeLine(log, line);
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        lastLogLine = trimmed.length() > 300 ? trimmed.substring(0, 300) : trimmed;
+                    }
                     synchronized (ringLock) {
                         ring.addLast(line);
                         while (ring.size() > RING_LINES) {
@@ -337,7 +427,9 @@ public final class NanbeigeServer {
         try {
             File dir = new File(appContext.getFilesDir(), "logs");
             dir.mkdirs();
-            return new OutputStreamWriter(new FileOutputStream(new File(dir, "llama-server.log"), false),
+            File f = new File(dir, "llama-server.log");
+            logFile = f;
+            return new OutputStreamWriter(new FileOutputStream(f, false),
                     Charset.forName("UTF-8"));
         } catch (Throwable e) {
             Log.w(TAG, "cannot open llama-server.log", e);

@@ -29,23 +29,22 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import com.oc.ide.nanbeige.NanbeigeDownloader;
-import com.oc.ide.nanbeige.NanbeigeModel;
-
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.Locale;
 
 /**
- * Clean, minimal native setup screen shown only when the fixed Nanbeige GGUF
- * model is missing. Offers (1) direct Hugging Face download with an optional
- * in-memory Read token and gated-repo guidance, (2) re-checking the shared
- * Download folder / importing a local .gguf via the system file picker, and
- * (3) continuing without the local model (cloud providers only).
+ * Strict startup gate for NBCode. The app can only enter OpenCode when BOTH:
+ *  1. the exact-size Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf (2,574,808,416 bytes) is present, and
+ *  2. the bundled llama-server on 127.0.0.1:8080 is actually up (GET /health = HTTP 200 OK).
  *
- * If the model file already exists with the exact expected byte length, this
- * screen is never shown and the app launches straight into OpenCode.
+ * Phase 1 (model missing): Hugging Face download with optional in-memory Read token,
+ * re-check Download folders, or import a local .gguf via the system picker.
+ * There is NO "continue without the local model" bypass.
+ * Phase 2 (model present): loading panel while llama-server loads the 2.57 GB model;
+ * on crash/timeout the gate stays on screen with the exit code, the last stderr lines
+ * and a "다시 시도" button.
  */
 public final class NanbeigeSetupView {
 
@@ -55,9 +54,11 @@ public final class NanbeigeSetupView {
     public static final int REQUEST_STORAGE_PERM = 3002;
 
     public interface Listener {
+        /** Model file is present; the host should start llama-server and poll its state. */
         void onModelReady(File model);
 
-        void onSkip();
+        /** User tapped "다시 시도" after a llama-server failure. */
+        void onRetryServer();
     }
 
     private static final int COLOR_BG = 0xFF0B1518;
@@ -66,7 +67,6 @@ public final class NanbeigeSetupView {
     private static final int COLOR_TEXT = 0xFFF2EFE8;
     private static final int COLOR_SUB = 0xFF9DB3B5;
     private static final int COLOR_ACCENT = 0xFF2FA49C;
-    private static final int COLOR_ACCENT_DARK = 0xFF1C6B66;
     private static final int COLOR_WARN = 0xFFE6B45C;
     private static final int COLOR_ERROR = 0xFFF07C6C;
     private static final int COLOR_OK = 0xFF7AD6A6;
@@ -77,6 +77,7 @@ public final class NanbeigeSetupView {
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final FrameLayout rootView;
+    // Phase 1: setup (model missing)
     private final ScrollView scroll;
     private final LinearLayout content;
     private final LinearLayout permissionCard;
@@ -88,14 +89,37 @@ public final class NanbeigeSetupView {
     private final Button cancelBtn;
     private final Button recheckBtn;
     private final Button pickBtn;
-    private final Button skipBtn;
     private final Button openPageBtn;
+    // Phase 2: llama-server loading / error gate
+    private final ScrollView serverScroll;
+    private final ProgressBar serverSpinner;
+    private final TextView serverStatus;
+    private final TextView serverDetail;
+    private final TextView serverElapsed;
+    private final LinearLayout serverErrorCard;
+    private final TextView serverErrorText;
+    private final TextView serverLogText;
+    private final Button retryBtn;
 
     private NanbeigeDownloader downloader;
     private volatile boolean busy = false;
     private volatile boolean importing = false;
     private volatile boolean finished = false;
     private volatile boolean disposed = false;
+    private boolean serverPhase = false;
+    private boolean gateErrorShown = false;
+    private long loadingStartMs = 0L;
+
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            if (disposed || !serverPhase || gateErrorShown) {
+                return;
+            }
+            updateElapsed();
+            ui.postDelayed(this, 1000L);
+        }
+    };
 
     public NanbeigeSetupView(Activity activity, Listener listener) {
         this.activity = activity;
@@ -106,6 +130,7 @@ public final class NanbeigeSetupView {
         rootView.setBackgroundColor(COLOR_BG);
         rootView.setClickable(true);
 
+        // ---------------- Phase 1: setup view ----------------
         scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(COLOR_BG);
@@ -116,7 +141,6 @@ public final class NanbeigeSetupView {
         int pad = dp(22);
         content.setPadding(pad, dp(28), pad, dp(36));
 
-        // Header
         TextView title = textView("NBCode", 30, COLOR_TEXT, true);
         title.setLetterSpacing(0.02f);
         content.addView(title);
@@ -124,7 +148,6 @@ public final class NanbeigeSetupView {
         subtitle.setPadding(0, dp(4), 0, dp(16));
         content.addView(subtitle);
 
-        // Model info card
         LinearLayout infoCard = card();
         infoCard.addView(textView("고정 모델 파일", 13, COLOR_ACCENT, true));
         TextView info = textView(
@@ -137,7 +160,6 @@ public final class NanbeigeSetupView {
         infoCard.addView(info);
         addWithMargin(content, infoCard, 0, 0, 0, dp(14));
 
-        // Storage permission card (only when needed)
         permissionCard = card();
         permissionCard.addView(textView("저장소 접근 권한이 필요해요", 14, COLOR_WARN, true));
         TextView permDesc = textView("안드로이드 12에서는 ‘모든 파일 접근’ 권한이 있어야 Download 폴더에 이미 받아 둔 모델 파일을 읽을 수 있어요.",
@@ -154,7 +176,6 @@ public final class NanbeigeSetupView {
         permissionCard.addView(permBtn);
         addWithMargin(content, permissionCard, 0, 0, 0, dp(14));
 
-        // Section 1: Hugging Face download
         content.addView(sectionHeader("1 · Hugging Face에서 다운로드"));
         TextView gated = textView(
                 "이 모델은 Hugging Face gated 저장소(hletrd/Nanbeige4.3-3B-Uncensored-GGUF)예요.\n"
@@ -219,7 +240,6 @@ public final class NanbeigeSetupView {
         });
         addWithMargin(content, cancelBtn, 0, dp(6), 0, dp(4));
 
-        // Section 2: existing file
         content.addView(sectionHeader("2 · 이미 받아 둔 파일 사용"));
         TextView localDesc = textView(
                 "Download/Operit/models/llama/ 또는 Download/ 폴더에 파일이 있으면 자동으로 인식해요. "
@@ -245,21 +265,12 @@ public final class NanbeigeSetupView {
         row2.addView(pickBtn, weightParams(1, 0));
         content.addView(row2);
 
-        // Section 3: skip / cloud only
-        content.addView(sectionHeader("3 · 로컬 모델 없이 계속"));
-        TextView skipDesc = textView(
-                "클라우드 제공자(OpenAI, Anthropic, Google 등)만으로 OpenCode를 사용합니다. "
-                        + "나중에 모델 파일을 받아 두면 다음 실행부터 자동으로 로컬 모델이 켜져요.",
-                12, COLOR_SUB, false);
-        addWithMargin(content, skipDesc, 0, 0, 0, dp(8));
-        skipBtn = button("로컬 모델 없이 계속 (클라우드 모드)", 0xFF1C3337, COLOR_TEXT);
-        skipBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                skipLocal();
-            }
-        });
-        content.addView(skipBtn);
+        TextView gateNote = textView(
+                "모델 파일이 있고 로컬 모델 서버(llama-server)의 /health가 정상(200 OK)일 때만 OpenCode로 들어갈 수 있어요. "
+                        + "다른 모델·클라우드 모드로 우회하는 버튼은 없습니다.",
+                12, COLOR_WARN, false);
+        gateNote.setPadding(0, dp(18), 0, 0);
+        content.addView(gateNote);
 
         statusView = textView("", 13, COLOR_TEXT, false);
         statusView.setPadding(0, dp(16), 0, 0);
@@ -267,34 +278,218 @@ public final class NanbeigeSetupView {
 
         scroll.addView(content, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // ---------------- Phase 2: llama-server loading / error gate ----------------
+        serverScroll = new ScrollView(activity);
+        serverScroll.setFillViewport(true);
+        serverScroll.setBackgroundColor(COLOR_BG);
+        serverScroll.setFitsSystemWindows(true);
+        serverScroll.setVisibility(View.GONE);
+
+        LinearLayout serverContent = new LinearLayout(activity);
+        serverContent.setOrientation(LinearLayout.VERTICAL);
+        serverContent.setPadding(pad, dp(28), pad, dp(36));
+
+        TextView sTitle = textView("NBCode", 30, COLOR_TEXT, true);
+        sTitle.setLetterSpacing(0.02f);
+        serverContent.addView(sTitle);
+        TextView sSub = textView("Nanbeige4.3-3B-Uncensored · 로컬 모델 서버 확인", 14, COLOR_ACCENT, false);
+        sSub.setPadding(0, dp(4), 0, dp(16));
+        serverContent.addView(sSub);
+
+        LinearLayout loadCard = card();
+        LinearLayout loadRow = hRow();
+        serverSpinner = new ProgressBar(activity);
+        int spinnerSize = dp(36);
+        loadRow.addView(serverSpinner, new LinearLayout.LayoutParams(spinnerSize, spinnerSize));
+        LinearLayout loadTexts = new LinearLayout(activity);
+        loadTexts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams loadTextsLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        loadTextsLp.leftMargin = dp(14);
+        serverStatus = textView("llama-server 시작 중…", 16, COLOR_TEXT, true);
+        loadTexts.addView(serverStatus);
+        serverDetail = textView("", 12, COLOR_SUB, false);
+        serverDetail.setPadding(0, dp(4), 0, 0);
+        serverDetail.setMaxLines(4);
+        loadTexts.addView(serverDetail);
+        loadRow.addView(loadTexts, loadTextsLp);
+        loadCard.addView(loadRow);
+        serverElapsed = textView("경과 00:00", 12, COLOR_SUB, false);
+        serverElapsed.setPadding(0, dp(12), 0, 0);
+        loadCard.addView(serverElapsed);
+        TextView loadNote = textView(
+                "2.57 GB 모델을 메모리에 올려 /health가 200 OK를 반환할 때까지 기다립니다. "
+                        + "기기에 따라 1~3분 걸릴 수 있고, 준비되면 OpenCode가 자동으로 열립니다.",
+                12, COLOR_SUB, false);
+        loadNote.setPadding(0, dp(10), 0, 0);
+        loadCard.addView(loadNote);
+        addWithMargin(serverContent, loadCard, 0, 0, 0, dp(14));
+
+        serverErrorCard = card();
+        serverErrorCard.addView(textView("로컬 모델 서버를 시작하지 못했습니다", 16, COLOR_ERROR, true));
+        TextView errDesc = textView(
+                "아래 오류와 llama-server 로그를 확인한 뒤 ‘다시 시도’를 눌러 주세요. "
+                        + "서버가 정상이 아니면 OpenCode 화면으로 넘어가지 않습니다.",
+                12, COLOR_SUB, false);
+        errDesc.setPadding(0, dp(4), 0, dp(10));
+        serverErrorCard.addView(errDesc);
+        serverErrorText = textView("", 12, COLOR_ERROR, false);
+        serverErrorText.setTextIsSelectable(true);
+        serverErrorCard.addView(serverErrorText);
+        TextView logLabel = textView("llama-server.log tail (files/logs/llama-server.log)", 11, COLOR_ACCENT, true);
+        logLabel.setPadding(0, dp(12), 0, dp(4));
+        serverErrorCard.addView(logLabel);
+        serverLogText = textView("", 11, COLOR_SUB, false);
+        serverLogText.setTypeface(Typeface.MONOSPACE);
+        serverLogText.setTextIsSelectable(true);
+        serverLogText.setBackground(roundRect(0xFF0E1E21, 10, COLOR_CARD_STROKE, 1));
+        serverLogText.setPadding(dp(10), dp(8), dp(10), dp(8));
+        serverErrorCard.addView(serverLogText);
+        retryBtn = button("다시 시도", COLOR_ACCENT, Color.WHITE);
+        retryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                gateErrorShown = false;
+                if (listener != null) {
+                    listener.onRetryServer();
+                }
+            }
+        });
+        LinearLayout.LayoutParams retryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        retryLp.topMargin = dp(14);
+        serverErrorCard.addView(retryBtn, retryLp);
+        serverErrorCard.setVisibility(View.GONE);
+        addWithMargin(serverContent, serverErrorCard, 0, 0, 0, dp(14));
+
+        serverScroll.addView(serverContent, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         rootView.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootView.addView(serverScroll, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         refreshPermissionUi();
+        applySystemBarColors();
+    }
 
-        // Keep the setup screen's system bars in the same deep slate palette.
-        try {
-            android.view.Window win = activity.getWindow();
-            if (win != null) {
-                win.setStatusBarColor(COLOR_BG);
-                win.setNavigationBarColor(COLOR_BG);
-                int flags = win.getDecorView().getSystemUiVisibility();
-                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-                }
-                win.getDecorView().setSystemUiVisibility(flags);
-            }
-        } catch (Throwable ignored) {
+    /** Starts the gate: model present -> llama-server phase, otherwise setup UI. */
+    public void begin() {
+        if (finished || disposed) {
+            return;
+        }
+        refreshPermissionUi();
+        File ready = NanbeigeModel.findReadyModel(ctx);
+        if (ready != null) {
+            enterServerPhase(ready);
+        } else {
+            showSetupUi();
         }
     }
 
-    /** True when the setup screen should be shown instead of launching OpenCode. */
-    public static boolean needsSetup(Context context) {
-        if (NanbeigeModel.findReadyModel(context) != null) {
-            return false;
+    /** True whenever the model file has the exact expected size (model gate only). */
+    public static boolean hasModel(Context context) {
+        return NanbeigeModel.findReadyModel(context) != null;
+    }
+
+    private void showSetupUi() {
+        serverPhase = false;
+        gateErrorShown = false;
+        ui.removeCallbacks(ticker);
+        serverScroll.setVisibility(View.GONE);
+        scroll.setVisibility(View.VISIBLE);
+    }
+
+    private void enterServerPhase(File model) {
+        if (finished || disposed || serverPhase) {
+            return;
         }
-        return !NanbeigeModel.isSkipped(context);
+        serverPhase = true;
+        scroll.setVisibility(View.GONE);
+        serverScroll.setVisibility(View.VISIBLE);
+        showLoading();
+        Log.i(TAG, "model present, entering llama-server gate: " + model.getAbsolutePath());
+        if (listener != null) {
+            listener.onModelReady(model);
+        }
+    }
+
+    /** Shows the loading panel (initial start and retry). */
+    public void showLoading() {
+        if (finished || disposed) {
+            return;
+        }
+        serverPhase = true;
+        gateErrorShown = false;
+        scroll.setVisibility(View.GONE);
+        serverScroll.setVisibility(View.VISIBLE);
+        serverErrorCard.setVisibility(View.GONE);
+        retryBtn.setVisibility(View.GONE);
+        serverSpinner.setVisibility(View.VISIBLE);
+        serverStatus.setText("llama-server 시작 중…");
+        serverStatus.setTextColor(COLOR_TEXT);
+        serverDetail.setText("");
+        serverLogText.setText("");
+        serverErrorText.setText("");
+        loadingStartMs = System.currentTimeMillis();
+        updateElapsed();
+        ui.removeCallbacks(ticker);
+        ui.postDelayed(ticker, 1000L);
+    }
+
+    /** Called by the host polling loop while llama-server is starting/loading. */
+    public void updateLoading(String status, String lastLogLine) {
+        if (disposed || !serverPhase || gateErrorShown) {
+            return;
+        }
+        String label;
+        if (NanbeigeServer.STATUS_LOADING.equals(status)) {
+            label = "모델 불러오는 중… (2.57 GB)";
+        } else if (NanbeigeServer.STATUS_STARTING.equals(status)) {
+            label = "llama-server 시작 중…";
+        } else if (NanbeigeServer.STATUS_READY.equals(status)) {
+            label = "모델 서버 준비 완료";
+        } else {
+            label = "로컬 모델 서버 준비 중…";
+        }
+        serverStatus.setText(label);
+        if (lastLogLine != null && !lastLogLine.isEmpty()) {
+            serverDetail.setText(lastLogLine);
+        }
+        updateElapsed();
+    }
+
+    /** Called by the host when llama-server exited, failed or timed out. */
+    public void showServerError(String message, String logTail) {
+        if (disposed) {
+            return;
+        }
+        serverPhase = true;
+        gateErrorShown = true;
+        ui.removeCallbacks(ticker);
+        scroll.setVisibility(View.GONE);
+        serverScroll.setVisibility(View.VISIBLE);
+        serverSpinner.setVisibility(View.GONE);
+        serverStatus.setText("로컬 모델 서버를 시작하지 못했습니다");
+        serverStatus.setTextColor(COLOR_ERROR);
+        serverDetail.setText("");
+        serverErrorText.setText(message == null || message.isEmpty() ? "알 수 없는 오류" : message);
+        serverLogText.setText(logTail == null || logTail.isEmpty()
+                ? "(llama-server.log 내용이 비어 있습니다)" : logTail);
+        serverErrorCard.setVisibility(View.VISIBLE);
+        retryBtn.setVisibility(View.VISIBLE);
+        updateElapsed();
+    }
+
+    private void updateElapsed() {
+        if (loadingStartMs <= 0L) {
+            serverElapsed.setText("경과 00:00");
+            return;
+        }
+        long secs = Math.max(0L, (System.currentTimeMillis() - loadingStartMs) / 1000L);
+        serverElapsed.setText(String.format(Locale.US, "경과 %02d:%02d", secs / 60L, secs % 60L));
     }
 
     public View view() {
@@ -304,6 +499,7 @@ public final class NanbeigeSetupView {
     public void dismiss() {
         finished = true;
         disposed = true;
+        ui.removeCallbacks(ticker);
         cancelDownloaderQuietly();
         try {
             rootView.setVisibility(View.GONE);
@@ -336,11 +532,11 @@ public final class NanbeigeSetupView {
             return;
         }
         refreshPermissionUi();
-        if (!busy) {
+        if (!busy && !serverPhase) {
             File ready = NanbeigeModel.findReadyModel(ctx);
             if (ready != null) {
                 setStatus("모델 파일을 찾았습니다: " + ready.getAbsolutePath(), COLOR_OK);
-                finishWithModel(ready);
+                enterServerPhase(ready);
             }
         }
     }
@@ -356,8 +552,8 @@ public final class NanbeigeSetupView {
             setStatus("저장소 권한이 아직 허용되지 않았어요. Download 폴더의 기존 모델을 읽으려면 권한이 필요합니다.", COLOR_WARN);
         }
         File ready = NanbeigeModel.findReadyModel(ctx);
-        if (ready != null && !busy) {
-            finishWithModel(ready);
+        if (ready != null && !busy && !serverPhase) {
+            enterServerPhase(ready);
         }
     }
 
@@ -401,7 +597,7 @@ public final class NanbeigeSetupView {
     }
 
     private void startDownload() {
-        if (busy || finished || disposed) {
+        if (busy || finished || disposed || serverPhase) {
             return;
         }
         final String token = tokenInput.getText() == null ? "" : tokenInput.getText().toString().trim();
@@ -477,7 +673,7 @@ public final class NanbeigeSetupView {
                         busy = false;
                         progressBar.setProgress(1000);
                         progressText.setText("완료 · " + NanbeigeModel.humanBytes(file.length()));
-                        setStatus("모델 확인 완료! OpenCode를 시작합니다…", COLOR_OK);
+                        setStatus("모델 확인 완료! 로컬 모델 서버를 시작합니다…", COLOR_OK);
                         try {
                             tokenInput.setText("");
                         } catch (Throwable ignored) {
@@ -533,7 +729,7 @@ public final class NanbeigeSetupView {
     }
 
     private void recheckDownloads() {
-        if (busy || finished || disposed) {
+        if (busy || finished || disposed || serverPhase) {
             return;
         }
         File ready = NanbeigeModel.findReadyModel(ctx);
@@ -569,7 +765,7 @@ public final class NanbeigeSetupView {
     }
 
     private void pickGguf() {
-        if (busy || finished || disposed) {
+        if (busy || finished || disposed || serverPhase) {
             return;
         }
         try {
@@ -592,7 +788,7 @@ public final class NanbeigeSetupView {
 
     /** Called from MainActivity.onActivityResult for REQUEST_PICK_GGUF. */
     public void onFilePicked(int resultCode, Intent data) {
-        if (finished || disposed || busy) {
+        if (finished || disposed || busy || serverPhase) {
             return;
         }
         if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
@@ -756,7 +952,7 @@ public final class NanbeigeSetupView {
                             busy = false;
                             progressBar.setProgress(1000);
                             progressText.setText("완료 · " + NanbeigeModel.humanBytes(dest.length()));
-                            setStatus("가져오기 완료! OpenCode를 시작합니다…", COLOR_OK);
+                            setStatus("가져오기 완료! 로컬 모델 서버를 시작합니다…", COLOR_OK);
                             finishWithModel(dest);
                         }
                     });
@@ -801,30 +997,13 @@ public final class NanbeigeSetupView {
         setStatus(message, COLOR_ERROR);
     }
 
-    private void skipLocal() {
-        if (busy || finished || disposed) {
-            return;
-        }
-        finished = true;
-        cancelDownloaderQuietly();
-        NanbeigeModel.setSkipped(ctx, true);
-        Log.i(TAG, "user skipped local model; continuing with cloud providers");
-        if (listener != null) {
-            listener.onSkip();
-        }
-    }
-
     private void finishWithModel(File file) {
-        if (finished) {
+        if (finished || disposed || serverPhase) {
             return;
         }
-        finished = true;
         cancelDownloaderQuietly();
-        NanbeigeModel.setSkipped(ctx, false);
         Log.i(TAG, "local model ready: " + file.getAbsolutePath() + " (" + file.length() + " bytes)");
-        if (listener != null) {
-            listener.onModelReady(file);
-        }
+        enterServerPhase(file);
     }
 
     private void cancelDownloaderQuietly() {
@@ -841,13 +1020,11 @@ public final class NanbeigeSetupView {
         downloadBtn.setEnabled(enabled);
         recheckBtn.setEnabled(enabled);
         pickBtn.setEnabled(enabled);
-        skipBtn.setEnabled(enabled);
         openPageBtn.setEnabled(enabled);
         tokenInput.setEnabled(enabled);
         downloadBtn.setAlpha(enabled ? 1f : 0.45f);
         recheckBtn.setAlpha(enabled ? 1f : 0.45f);
         pickBtn.setAlpha(enabled ? 1f : 0.45f);
-        skipBtn.setAlpha(enabled ? 1f : 0.45f);
         cancelBtn.setVisibility(isBusy && !importing ? View.VISIBLE : View.GONE);
         if (!isBusy) {
             cancelBtn.setVisibility(View.GONE);
@@ -865,6 +1042,23 @@ public final class NanbeigeSetupView {
     }
 
     // ---------- view helpers ----------
+
+    private void applySystemBarColors() {
+        try {
+            android.view.Window win = activity.getWindow();
+            if (win != null) {
+                win.setStatusBarColor(COLOR_BG);
+                win.setNavigationBarColor(COLOR_BG);
+                int flags = win.getDecorView().getSystemUiVisibility();
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+                win.getDecorView().setSystemUiVisibility(flags);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
 
     private int dp(int value) {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
