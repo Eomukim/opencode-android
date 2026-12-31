@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.os.IBinder;
 import android.util.Log;
 
+import com.oc.ide.nanbeige.NanbeigeServer;
 import com.oc.ide.runtime.RuntimeManager;
 import com.oc.ide.shell.ShizukuBridge;
 
@@ -20,6 +21,7 @@ public final class CoreServerService extends Service {
     private WakeLockHolder wakeLock;
     private OpenUrlWatcher openUrlWatcher;
     private CoreProcessSupervisor supervisor;
+    private NanbeigeServer nanbeigeServer;
 
     @Override
     public void onCreate() {
@@ -43,6 +45,11 @@ public final class CoreServerService extends Service {
         openUrlWatcher = new OpenUrlWatcher(this);
         openUrlWatcher.start();
 
+        // Supervises the bundled llama.cpp v1.2.0 llama-server (127.0.0.1:8080) for the
+        // fixed Nanbeige4.3-3B-Uncensored GGUF. It no-ops when the model file is absent.
+        nanbeigeServer = new NanbeigeServer(this, runtime);
+        nanbeigeServer.start();
+
         supervisor = new CoreProcessSupervisor(this, runtime, openUrlWatcher);
         supervisor.start();
 
@@ -51,6 +58,9 @@ public final class CoreServerService extends Service {
 
     @Override
     public void onDestroy() {
+        if (nanbeigeServer != null) {
+            nanbeigeServer.stop();
+        }
         if (supervisor != null) {
             supervisor.stop();
         }

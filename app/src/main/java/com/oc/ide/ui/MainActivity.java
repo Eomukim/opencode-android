@@ -24,6 +24,7 @@ import java.util.List;
 import com.oc.ide.bridge.AndroidBridge;
 import com.oc.ide.core.CoreRuntimeState;
 import com.oc.ide.core.CoreServiceLauncher;
+import com.oc.ide.nanbeige.NanbeigeSetupView;
 import com.oc.ide.oauth.OAuthManager;
 import com.oc.ide.runtime.RuntimeManager;
 import com.oc.ide.shell.ShizukuBridge;
@@ -70,6 +71,8 @@ public class MainActivity extends Activity
     private WebViewHost webViewHost;
     private SplashController splash;
     private FrameLayout rootLayout;
+    private NanbeigeSetupView nanbeigeSetup;
+    private boolean coreStarted = false;
 
     private boolean appLoaded = false;
     private volatile boolean uiReadySignaled = false;
@@ -178,10 +181,52 @@ public class MainActivity extends Activity
         splash.installExitAnimation(this);
 
         splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
-        startCoreService();
-
-        handler.postDelayed(pollServer, 30);
         handleUpdateNotificationIntent(getIntent());
+
+        // NBCode: if the fixed Nanbeige GGUF is already present (exact byte length),
+        // or the user chose cloud-only mode, launch straight into OpenCode.
+        // Otherwise show the minimal native setup screen before starting the core.
+        if (NanbeigeSetupView.needsSetup(this)) {
+            showNanbeigeSetup();
+        } else {
+            beginCoreStartup();
+        }
+    }
+
+    private void showNanbeigeSetup() {
+        nanbeigeSetup = new NanbeigeSetupView(this, new NanbeigeSetupView.Listener() {
+            @Override
+            public void onModelReady(java.io.File model) {
+                onNanbeigeSetupFinished();
+            }
+
+            @Override
+            public void onSkip() {
+                onNanbeigeSetupFinished();
+            }
+        });
+        rootLayout.addView(nanbeigeSetup.view(), ViewParams.full());
+        rootLayout.bringChildToFront(nanbeigeSetup.view());
+    }
+
+    private void onNanbeigeSetupFinished() {
+        if (nanbeigeSetup != null) {
+            nanbeigeSetup.dismiss();
+            nanbeigeSetup = null;
+        }
+        beginCoreStartup();
+    }
+
+    private void beginCoreStartup() {
+        if (coreStarted) {
+            return;
+        }
+        coreStarted = true;
+        splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
+        splash.showLoading();
+        startCoreService();
+        handler.removeCallbacks(pollServer);
+        handler.postDelayed(pollServer, 30);
     }
 
     private void startCoreService() {
@@ -342,6 +387,10 @@ public class MainActivity extends Activity
             androidBridge.setCoreOriginActive(false);
             androidBridge.setActivity(null);
         }
+        if (nanbeigeSetup != null) {
+            nanbeigeSetup.dispose();
+            nanbeigeSetup = null;
+        }
         AppLifecycle.destroy(handler);
         if (webViewHost != null) {
             webViewHost.destroy();
@@ -397,7 +446,12 @@ public class MainActivity extends Activity
         activityResumed = true;
         com.oc.ide.core.WakeLockHolder.onUiForegrounded();
         handler.removeCallbacks(pollServer);
-        handler.post(pollServer);
+        if (coreStarted) {
+            handler.post(pollServer);
+        }
+        if (nanbeigeSetup != null) {
+            nanbeigeSetup.onHostResume();
+        }
         applyHighRefreshRate();
         if (webViewHost != null) {
             AppLifecycle.resume(webViewHost.getWebView());
@@ -476,6 +530,9 @@ public class MainActivity extends Activity
 
     @Override
     public void onBackPressed() {
+        if (nanbeigeSetup != null && nanbeigeSetup.handleBack()) {
+            return;
+        }
         if (!BackNavigator.handle(webViewHost != null ? webViewHost.getWebView() : null)) {
             super.onBackPressed();
         }
@@ -620,6 +677,12 @@ public class MainActivity extends Activity
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == NanbeigeSetupView.REQUEST_PICK_GGUF) {
+            if (nanbeigeSetup != null) {
+                nanbeigeSetup.onFilePicked(resultCode, data);
+            }
+            return;
+        }
         if (requestCode == REQUEST_FILE_CHOOSER) {
             if (filePathCallback != null) {
                 Uri[] results = null;
@@ -837,6 +900,12 @@ public class MainActivity extends Activity
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == NanbeigeSetupView.REQUEST_STORAGE_PERM) {
+            if (nanbeigeSetup != null) {
+                nanbeigeSetup.onStoragePermissionResult();
+            }
+            return;
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
                     == PackageManager.PERMISSION_GRANTED) {

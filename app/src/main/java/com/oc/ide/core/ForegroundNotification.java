@@ -28,8 +28,8 @@ public final class ForegroundNotification {
                 ? new Notification.Builder(service, CHANNEL_ID)
                 : new Notification.Builder(service);
         Notification notification = builder
-                .setContentTitle("OpenCode")
-                .setContentText("Core running")
+                .setContentTitle("NBCode")
+                .setContentText("OpenCode 코어 실행 중")
                 .setSmallIcon(service.getResources().getIdentifier("ic_notification", "drawable", service.getPackageName()) != 0
                         ? service.getResources().getIdentifier("ic_notification", "drawable", service.getPackageName())
                         : android.R.drawable.stat_notify_sync)

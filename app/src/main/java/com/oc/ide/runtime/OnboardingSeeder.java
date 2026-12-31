@@ -80,7 +80,8 @@ public final class OnboardingSeeder {
             seedBundledAgentsMd(appContext, agentsFile);
 
             // 3. Ensure ~/.config/opencode/opencode.json loads AGENTS.md + rules/*.md
-            ensureOpenCodeConfigJson(ocConfigDir, agentsFile);
+            //    and registers the local NBCode llama-server provider/default model.
+            ensureOpenCodeConfigJson(appContext, ocConfigDir, agentsFile);
 
             // 4. Ensure ~/.gitconfig trusts Android shared storage (/sdcard/*)
             ensureGitSafeDirectory(filesDir);
@@ -111,7 +112,7 @@ public final class OnboardingSeeder {
         }
     }
 
-    private static void ensureOpenCodeConfigJson(File ocConfigDir, File agentsFile) {
+    private static void ensureOpenCodeConfigJson(Context appContext, File ocConfigDir, File agentsFile) {
         try {
             File cfgFile = new File(ocConfigDir, "opencode.json");
             JSONObject root = new JSONObject();
@@ -167,11 +168,76 @@ public final class OnboardingSeeder {
                 skillPaths.put(skillsDirPath);
                 dirty = true;
             }
+            boolean localModelPresent = com.oc.ide.nanbeige.NanbeigeModel.findReadyModel(appContext) != null;
+            if (ensureLocalNanbeigeProvider(root, localModelPresent)) {
+                dirty = true;
+            }
             if (dirty || !cfgFile.isFile()) {
                 AtomicFileWriter.writeText(cfgFile, root.toString(2) + "\n");
             }
         } catch (Exception e) {
             Log.w(TAG, "ensureOpenCodeConfigJson notice: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Registers (and keeps up to date) the local OpenAI-compatible provider pointing at the
+     * bundled llama-server (http://127.0.0.1:8080/v1) with the fixed Nanbeige model, and sets it
+     * as OpenCode's default model when the GGUF is present and the user has not chosen another.
+     * Other providers/settings are never touched.
+     */
+    private static boolean ensureLocalNanbeigeProvider(JSONObject root, boolean localModelPresent) {
+        try {
+            boolean dirty = false;
+            JSONObject providers = root.optJSONObject("provider");
+            if (providers == null) {
+                providers = new JSONObject();
+                root.put("provider", providers);
+                dirty = true;
+            }
+            JSONObject fresh = new JSONObject();
+            fresh.put("npm", "@ai-sdk/openai-compatible");
+            fresh.put("name", "NBCode Local (Nanbeige 4.3 3B)");
+            JSONObject options = new JSONObject();
+            options.put("baseURL", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_BASE_URL);
+            options.put("apiKey", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_API_KEY);
+            // Local 3B inference can be slow on a phone: never time out a request.
+            options.put("timeout", false);
+            options.put("headerTimeout", false);
+            options.put("chunkTimeout", false);
+            fresh.put("options", options);
+            JSONObject models = new JSONObject();
+            JSONObject model = new JSONObject();
+            model.put("name", "Nanbeige4.3-3B-Uncensored Q4_K_M");
+            model.put("tool_call", true);
+            JSONObject limit = new JSONObject();
+            limit.put("context", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_CONTEXT);
+            limit.put("output", 4096);
+            model.put("limit", limit);
+            models.put(com.oc.ide.nanbeige.NanbeigeModel.MODEL_ID, model);
+            fresh.put("models", models);
+
+            JSONObject existing = providers.optJSONObject(com.oc.ide.nanbeige.NanbeigeModel.PROVIDER_ID);
+            if (existing == null || !existing.toString().equals(fresh.toString())) {
+                providers.put(com.oc.ide.nanbeige.NanbeigeModel.PROVIDER_ID, fresh);
+                dirty = true;
+            }
+
+            String currentModel = root.has("model") && !root.isNull("model")
+                    ? String.valueOf(root.opt("model")).trim() : "";
+            if (localModelPresent && currentModel.isEmpty()) {
+                root.put("model", com.oc.ide.nanbeige.NanbeigeModel.MODEL_REF);
+                dirty = true;
+            } else if (!localModelPresent
+                    && com.oc.ide.nanbeige.NanbeigeModel.MODEL_REF.equals(currentModel)) {
+                // Model file was removed and the user skipped local setup: do not force a dead model.
+                root.remove("model");
+                dirty = true;
+            }
+            return dirty;
+        } catch (Exception e) {
+            Log.w(TAG, "ensureLocalNanbeigeProvider notice: " + e.getMessage());
+            return false;
         }
     }
 
