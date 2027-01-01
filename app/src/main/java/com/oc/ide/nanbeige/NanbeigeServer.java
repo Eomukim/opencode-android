@@ -49,8 +49,13 @@ public final class NanbeigeServer {
     private static final int RING_LINES = 200;
 
     // ---- r4 extreme-speed tuning (every flag verified against llama.cpp v1.2.0 common/arg.cpp) ----
-    /** Logical batch size for prompt processing (-b, default 2048). Must be a multiple of ubatch. */
-    private static final int TUNED_BATCH = 2048;
+    /**
+     * Logical batch size for prompt processing (-b, default 2048). Must be a multiple of ubatch.
+     * r5: 1024 (== ubatch) so llama-server returns to its task loop after every 1024-token block
+     * and answers the /slots status poll (progress updates at least every block) and lowers the
+     * peak compute-buffer size for the 16K context.
+     */
+    private static final int TUNED_BATCH = 1024;
     /** Physical micro-batch for prompt processing (-ub, default 512): fewer ubatch steps per prefill turn. */
     private static final int TUNED_UBATCH = 1024;
     /** Minimum matching chunk (tokens) reused from cached prompt via KV shift (--cache-reuse, default 0=off). */
@@ -722,7 +727,10 @@ public final class NanbeigeServer {
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(400);
-            conn.setReadTimeout(800);
+            // llama-server only services /slots between prompt-processing blocks, so a poll can wait
+            // for a whole block on a phone. A longer read timeout gives fresh data right after the
+            // block and keeps at most one pending status request on the server thread.
+            conn.setReadTimeout(15000);
             conn.setInstanceFollowRedirects(false);
             if (conn.getResponseCode() != 200) {
                 return null;
