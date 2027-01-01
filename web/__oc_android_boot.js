@@ -1541,17 +1541,24 @@
   }
 
   // ---------------------------------------------------------------------------
-  // r4: Korean thinking status + live elapsed timer pill.
+  // r5: live local-model status pill (prefill progress -> thinking -> done / error).
   //
-  // OpenCode v2.7.0 renders a reasoning part as [data-component="reasoning-part"]
-  // whose trigger shows the active shimmer label (ko: "생각 중") while the model is
-  // still inside its thinking block, and only prints elapsed seconds AFTER the block
-  // ends. This pill adds a live ticker ("생각하는 중 · N초") while thinking and a
-  // short summary ("생각 완료 · N초") when it ends. It is a fixed, pointer-events:none
-  // overlay appended to <body> - it never mutates SolidJS nodes or their text.
+  // OpenCode's timeline only shows a plain "작업 중" shimmer while it waits for
+  // the first streamed part of an assistant message. On a phone the local
+  // llama-server (3B Looped Transformer on CPU) can spend minutes in prompt
+  // processing before that first token arrives, so the app looked frozen.
+  // This overlay reads the real llama-server /slots progress through the
+  // Android bridge and shows:
+  //   - while waiting for the first part: "프롬프트 처리 중 · N초 · M토큰"
+  //     (or "모델 준비 중 · N초", or the exact llama-server error line)
+  //   - while reasoning streams: "생각하는 중 · N초"
+  //   - after reasoning: "생각 완료 · N초" for 3.6 s
+  // It is a fixed, pointer-events:none node appended to <body>; it never
+  // mutates SolidJS nodes or their text.
   // ---------------------------------------------------------------------------
   var THINKING_PILL_ID = "oc-android-thinking-pill";
-  var thinkingTimer = null;
+  var statusTimer = null;
+  var llamaStatusCache = { at: 0, data: null };
 
   function installThinkingTimerStyles() {
     try {
@@ -1572,6 +1579,7 @@
         "  align-items: center;",
         "  gap: 7px;",
         "  padding: 5px 11px;",
+        "  max-width: calc(100vw - 28px);",
         "  border-radius: 999px;",
         "  font-family: -apple-system, 'Noto Sans KR', 'Noto Sans CJK KR', 'Roboto', sans-serif;",
         "  font-size: 12px;",
@@ -1596,16 +1604,36 @@
         "  background: #5ad1c8;",
         "  flex: none;",
         "}",
+        "#" + THINKING_PILL_ID + " .oc-tp-text {",
+        "  overflow: hidden;",
+        "  text-overflow: ellipsis;",
+        "}",
         "#" + THINKING_PILL_ID + "[data-mode='thinking'] .oc-tp-dot {",
         "  animation: oc-tp-pulse 1.1s ease-out infinite;",
         "}",
+        "#" + THINKING_PILL_ID + "[data-mode='prefill'] .oc-tp-dot {",
+        "  background: #5b9dff;",
+        "  animation: oc-tp-pulse-blue 1.1s ease-out infinite;",
+        "}",
         "#" + THINKING_PILL_ID + "[data-mode='done'] .oc-tp-dot {",
         "  background: #8fa3b8;",
+        "}",
+        "#" + THINKING_PILL_ID + "[data-mode='error'] {",
+        "  background: rgba(118, 24, 24, 0.93);",
+        "  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(255, 130, 130, 0.5);",
+        "}",
+        "#" + THINKING_PILL_ID + "[data-mode='error'] .oc-tp-dot {",
+        "  background: #ff5d5d;",
         "}",
         "@keyframes oc-tp-pulse {",
         "  0% { box-shadow: 0 0 0 0 rgba(90, 209, 200, 0.55); }",
         "  70% { box-shadow: 0 0 0 6px rgba(90, 209, 200, 0); }",
         "  100% { box-shadow: 0 0 0 0 rgba(90, 209, 200, 0); }",
+        "}",
+        "@keyframes oc-tp-pulse-blue {",
+        "  0% { box-shadow: 0 0 0 0 rgba(91, 157, 255, 0.6); }",
+        "  70% { box-shadow: 0 0 0 6px rgba(91, 157, 255, 0); }",
+        "  100% { box-shadow: 0 0 0 0 rgba(91, 157, 255, 0); }",
         "}"
       ].join("\n");
       (document.head || document.documentElement).appendChild(st);
@@ -1637,7 +1665,7 @@
     }
   }
 
-  function setThinkingPill(mode, text, show) {
+  function setStatusPill(mode, text, show) {
     var el = getThinkingPill();
     if (!el) return;
     var txt = el.querySelector(".oc-tp-text");
@@ -1666,41 +1694,173 @@
     return false;
   }
 
-  function evalThinkingTimer() {
-    var st = thinkingTimer;
-    if (!st) return;
-    var active = isThinkingActiveInDom();
+  // OpenCode's session.timeline.working shimmer (ko "작업 중", en "Working", ...) is shown exactly
+  // while the assistant message exists but no part (text / reasoning / tool) has arrived yet.
+  function isWorkingActiveInDom() {
+    try {
+      var act = document.querySelectorAll('[data-component="text-shimmer"][data-active="true"]');
+      for (var i = 0; i < act.length; i++) {
+        var t = (act[i].textContent || "").replace(/\s+/g, "").toLowerCase();
+        if (!t) continue;
+        if (t === "작업중" || t === "working" || t === "工作中" || t === "作業中" || t === "작업 중") return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function fmtCount(n) {
+    var v = Math.max(0, Math.round(Number(n) || 0));
+    return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+
+  // Cached native llama-server snapshot (AndroidBridge.getLlamaStatusAuth, max 1 call / 600 ms).
+  function queryLlamaStatus() {
     var now = Date.now();
-    if (active) {
-      if (st.hideTimer) { clearTimeout(st.hideTimer); st.hideTimer = 0; }
-      if (st.fadeTimer) { clearTimeout(st.fadeTimer); st.fadeTimer = 0; }
-      if (!st.running) { st.running = true; st.startedAt = now; }
-      var secs = Math.max(0, Math.floor((now - st.startedAt) / 1000));
-      setThinkingPill("thinking", "생각하는 중 · " + secs + "초", true);
-    } else if (st.running && !st.hideTimer) {
-      // Grace delay (~0.9 s) so a virtualized/unmounted block or a repaint does not end the timer prematurely.
-      st.hideTimer = setTimeout(function () {
-        st.hideTimer = 0;
-        if (isThinkingActiveInDom()) return;
-        var secs = Math.max(0, Math.round((Date.now() - st.startedAt) / 1000));
-        st.running = false;
-        st.startedAt = 0;
-        setThinkingPill("done", "생각 완료 · " + secs + "초", true);
-        if (st.fadeTimer) clearTimeout(st.fadeTimer);
-        st.fadeTimer = setTimeout(function () {
-          st.fadeTimer = 0;
-          if (!st.running) setThinkingPill("done", "", false);
-        }, 3600);
-      }, 900);
+    if (now - llamaStatusCache.at < 600) return llamaStatusCache.data;
+    llamaStatusCache.at = now;
+    var d = null;
+    try {
+      if (host && typeof host.getLlamaStatusAuth === "function" && bridgeToken) {
+        var raw = host.getLlamaStatusAuth(bridgeToken);
+        if (raw && raw !== "{}") {
+          var parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") d = parsed;
+        }
+      }
+    } catch (e) {
+      d = null;
+    }
+    llamaStatusCache.data = d;
+    return d;
+  }
+
+  function llamaErrorText(s) {
+    if (!s) return "";
+    if (s.ready === true) return "";
+    var status = String(s.status || "");
+    if (status === "exited" || status === "error" || status === "no_model") {
+      var e = String(s.lastError || "");
+      var cut = e.indexOf("--- llama-server.log tail ---");
+      if (cut > 0) e = e.substring(0, cut);
+      e = e.replace(/\s+/g, " ").trim();
+      if (!e) e = String(s.lastLogLine || "").replace(/\s+/g, " ").trim();
+      if (!e) e = "llama-server 상태: " + status;
+      return e.length > 90 ? e.substring(0, 90) + "…" : e;
+    }
+    return "";
+  }
+
+  function showStatusError(st, now, errText) {
+    if (st.phase !== "error" || st.lastError !== errText) {
+      st.phase = "error";
+      st.phaseStart = now;
+      st.lastError = errText;
+    }
+    setStatusPill("error", "⚠ " + errText, true);
+  }
+
+  function evalStatusPill() {
+    var st = statusTimer;
+    if (!st) return;
+    var now = Date.now();
+    var activeThink = isThinkingActiveInDom();
+    var activeWork = !activeThink && isWorkingActiveInDom();
+
+    // Debounce brief DOM flicker: keep the current phase for up to 3 ticks (~750 ms).
+    if (activeThink) {
+      st.thinkOff = 0;
+    } else if (st.phase === "thinking" && st.thinkOff < 3) {
+      st.thinkOff++;
+      activeThink = true;
+    }
+    if (activeWork) {
+      st.workOff = 0;
+    } else if (st.phase === "waiting" && st.workOff < 3) {
+      st.workOff++;
+      activeWork = true;
+    }
+
+    if (activeThink) {
+      var thinkErr = llamaErrorText(queryLlamaStatus());
+      if (thinkErr) {
+        showStatusError(st, now, thinkErr);
+        return;
+      }
+      if (st.phase !== "thinking") {
+        st.phase = "thinking";
+        st.phaseStart = now;
+        st.thinkOff = 0;
+      }
+      var tsecs = Math.max(0, Math.floor((now - st.phaseStart) / 1000));
+      setStatusPill("thinking", "생각하는 중 · " + tsecs + "초", true);
+      return;
+    }
+
+    if (activeWork) {
+      if (st.phase !== "waiting") {
+        st.phase = "waiting";
+        st.phaseStart = now;
+        st.workOff = 0;
+      }
+      var wsecs = Math.max(0, Math.floor((now - st.phaseStart) / 1000));
+      var ls = queryLlamaStatus();
+      var werr = llamaErrorText(ls);
+      if (werr) {
+        showStatusError(st, now, werr);
+        return;
+      }
+      var text = "프롬프트 처리 중 · " + wsecs + "초";
+      if (ls && ls.ready === true) {
+        var pTok = Number(ls.promptTokens || 0);
+        var decoded = Number(ls.decoded || 0);
+        if (decoded > 0) {
+          text = "응답 생성 중 · " + wsecs + "초";
+        } else if (ls.processing === false && now - Number(ls.updatedAt || 0) < 5000) {
+          text = "모델 준비 중 · " + wsecs + "초";
+        }
+        if (pTok > 0 && decoded === 0) text += " · " + fmtCount(pTok) + "토큰";
+      } else if (ls && ls.ready === false) {
+        text = "모델 준비 중 · " + wsecs + "초";
+      }
+      setStatusPill("prefill", text, true);
+      return;
+    }
+
+    // Neither thinking nor waiting-for-first-part is showing.
+    if (st.phase === "thinking") {
+      var dur = Math.max(0, Math.round((now - st.phaseStart) / 1000));
+      st.phase = "done";
+      st.phaseStart = now;
+      setStatusPill("done", "생각 완료 · " + dur + "초", true);
+      return;
+    }
+    if (st.phase === "done") {
+      if (now - st.phaseStart >= 3600) {
+        st.phase = "idle";
+        setStatusPill("idle", "", false);
+      }
+      return;
+    }
+    if (st.phase === "error") {
+      if (now - st.phaseStart >= 8000) {
+        st.phase = "idle";
+        st.lastError = "";
+        setStatusPill("idle", "", false);
+      }
+      return;
+    }
+    if (st.phase !== "idle") {
+      st.phase = "idle";
+      setStatusPill("idle", "", false);
     }
   }
 
   function initThinkingTimer() {
     try {
       installThinkingTimerStyles();
-      if (!thinkingTimer) {
-        thinkingTimer = { running: false, startedAt: 0, hideTimer: 0, fadeTimer: 0 };
-        setInterval(evalThinkingTimer, 250);
+      if (!statusTimer) {
+        statusTimer = { phase: "idle", phaseStart: 0, thinkOff: 0, workOff: 0, lastError: "" };
+        setInterval(evalStatusPill, 250);
       }
     } catch (e) {}
   }

@@ -38,8 +38,14 @@ public final class NanbeigeModel {
     /** Bundled OpenCode v2.7.0 provider package for OpenAI-compatible endpoints. */
     public static final String PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible";
     public static final String LOCAL_API_KEY = "nbcode-local";
-    public static final int LOCAL_CONTEXT = 8192;
-    public static final int LOCAL_MAX_OUTPUT = 4096;
+    /**
+     * r5: 8192 was too small for OpenCode's fixed overhead (system prompt + AGENTS.md + ~20 built-in
+     * tool JSON schemas) once output is reserved, which left almost no room for the conversation and
+     * pushed long prompts into overflow/compaction. 16384 with q8_0 KV is ~1.56 GB on a 12 GB phone.
+     */
+    public static final int LOCAL_CONTEXT = 16384;
+    /** Output cap for the local model (reserved out of the context window by OpenCode). */
+    public static final int LOCAL_MAX_OUTPUT = 2048;
 
     private NanbeigeModel() {
     }

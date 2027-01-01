@@ -178,6 +178,18 @@ public final class AndroidBridge {
         return config.get();
     }
 
+    /**
+     * r5: read-only snapshot of the local llama-server gate + live /slots progress for the status
+     * pill (prompt processing progress and exact error lines). Reads volatile cached fields only.
+     */
+    @JavascriptInterface
+    public String getLlamaStatusAuth(String authToken) {
+        if (!isAuthorized(authToken)) {
+            return "{}";
+        }
+        return com.oc.ide.nanbeige.NanbeigeServer.bridgeStatusJson();
+    }
+
     @JavascriptInterface
     public void openUrl(String url) {
         if (!coreOriginActive) return;

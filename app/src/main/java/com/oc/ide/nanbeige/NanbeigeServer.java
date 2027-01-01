@@ -8,6 +8,7 @@ import com.oc.ide.runtime.RuntimeManager;
 import com.oc.ide.util.ProcessUtils;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -23,6 +24,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Supervises the bundled Pure Bionic ARM64 llama-server (llama.cpp v1.2.0 with
@@ -51,8 +55,13 @@ public final class NanbeigeServer {
     private static final int TUNED_UBATCH = 1024;
     /** Minimum matching chunk (tokens) reused from cached prompt via KV shift (--cache-reuse, default 0=off). */
     private static final int TUNED_CACHE_REUSE = 256;
-    /** Hard cap on <think> tokens per reasoning block (--reasoning-budget, -1 = unlimited). */
-    private static final int TUNED_REASONING_BUDGET = 768;
+    /**
+     * Hard cap on <think> tokens per reasoning block (--reasoning-budget, -1 = unlimited).
+     * r5: 384 (was 768 in r4). On a phone the looped 3B model decodes a few tokens per second, so
+     * 768 thinking tokens delayed the first answer by minutes; 384 keeps visible thinking while
+     * roughly halving that wait.
+     */
+    private static final int TUNED_REASONING_BUDGET = 384;
     /** r3-proven thread count used only by the last-resort baseline fallback. */
     private static final int BASELINE_THREADS = 4;
 
@@ -76,6 +85,18 @@ public final class NanbeigeServer {
     /** Last non-empty line written by llama-server (stdout+stderr), for the gate UI. */
     public static volatile String lastLogLine = "";
     private static volatile File logFile = null;
+
+    // ---- r5: live llama-server /slots snapshot (updated by the status poller every 500 ms) ----
+    private static volatile boolean slotPolled = false;
+    private static volatile boolean slotProcessing = false;
+    private static volatile int slotNCtx = 0;
+    private static volatile int slotPromptTokens = 0;
+    private static volatile int slotPromptProcessed = 0;
+    private static volatile int slotCached = 0;
+    private static volatile int slotDecoded = 0;
+    private static volatile boolean slotHasNext = false;
+    private static volatile long slotUpdatedAt = 0L;
+    private volatile boolean polling = false;
 
     private final Context appContext;
     private final RuntimeManager runtime;
@@ -103,6 +124,51 @@ public final class NanbeigeServer {
         status = STATUS_IDLE;
         lastError = null;
         lastLogLine = "";
+        slotPolled = false;
+        slotProcessing = false;
+        slotNCtx = 0;
+        slotPromptTokens = 0;
+        slotPromptProcessed = 0;
+        slotCached = 0;
+        slotDecoded = 0;
+        slotHasNext = false;
+        slotUpdatedAt = 0L;
+    }
+
+    /**
+     * r5: compact JSON snapshot of the local llama-server for the WebView status pill
+     * (AndroidBridge.getLlamaStatusAuth). Only reads cached volatile fields - never does network I/O
+     * on the JS bridge thread.
+     */
+    public static String bridgeStatusJson() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("ready", ready);
+            o.put("status", status == null ? "" : status);
+            o.put("lastError", clip(lastError, 500));
+            o.put("lastLogLine", clip(lastLogLine, 240));
+            o.put("polled", slotPolled);
+            o.put("processing", slotProcessing);
+            o.put("nCtx", slotNCtx);
+            o.put("promptTokens", slotPromptTokens);
+            o.put("promptProcessed", slotPromptProcessed);
+            o.put("cached", slotCached);
+            o.put("decoded", slotDecoded);
+            o.put("hasNext", slotHasNext);
+            o.put("updatedAt", slotUpdatedAt);
+            o.put("now", System.currentTimeMillis());
+            return o.toString();
+        } catch (Throwable t) {
+            return "{}";
+        }
+    }
+
+    private static String clip(String s, int max) {
+        if (s == null) {
+            return "";
+        }
+        String one = s.replace('\r', ' ').replace('\n', ' ').trim();
+        return one.length() > max ? one.substring(0, max) : one;
     }
 
     /** Last {@code maxLines} lines of files/logs/llama-server.log (for error display). */
@@ -146,6 +212,7 @@ public final class NanbeigeServer {
 
     public void stop() {
         stopping = true;
+        polling = false;
         ready = false;
         if (STATUS_READY.equals(status) || STATUS_LOADING.equals(status) || STATUS_STARTING.equals(status)) {
             status = STATUS_STOPPED;
@@ -251,6 +318,7 @@ public final class NanbeigeServer {
                             + NanbeigeModel.LOCAL_PORT);
                     CoreLogWriter.writeLine(log, "llama-server ready on http://"
                             + NanbeigeModel.LOCAL_HOST + ":" + NanbeigeModel.LOCAL_PORT);
+                    startStatusPoller();
                     if (listener != null) {
                         try {
                             listener.onReady();
@@ -263,6 +331,10 @@ public final class NanbeigeServer {
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
+                    polling = false;
+                    slotPolled = false;
+                    slotProcessing = false;
+                    slotUpdatedAt = System.currentTimeMillis();
                     ready = false;
                     if (!stopping) {
                         int code = ProcessUtils.exitCode(proc);
@@ -372,6 +444,11 @@ public final class NanbeigeServer {
             // inside one <think> block: once the budget is hit llama-server forces </think>.
             cmd.add("--reasoning-budget");
             cmd.add(String.valueOf(TUNED_REASONING_BUDGET));
+        }
+        if (!useBaselineFlags) {
+            // r5: expose GET /slots (v1.2.0 default is already enabled; pinned explicitly) so the
+            // native status poller can show REAL prompt-processing progress and keep a progress log.
+            cmd.add("--slots");
         }
         cmd.add("--no-webui");
         cmd.add("-np");
@@ -542,6 +619,150 @@ public final class NanbeigeServer {
     /** Official Nanbeige chat template bundled in assets/runtime/seed (fallback only). */
     private File bundledTemplateFile() {
         return new File(runtime.getRuntimeDir(), "seed/nanbeige_chat_template.jinja");
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // r5: live slot status poller (GET /slots every 500 ms while llama-server is healthy)
+    // ------------------------------------------------------------------------------------------
+
+    private static final class SlotSnapshot {
+        boolean processing;
+        int nCtx;
+        int promptTokens;
+        int promptProcessed;
+        int cached;
+        int decoded;
+        boolean hasNext;
+    }
+
+    private void startStatusPoller() {
+        if (polling) {
+            return;
+        }
+        polling = true;
+        Thread t = new Thread(this::runStatusPoller, "NanbeigeStatusPoller");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private Writer openStatusLog() {
+        try {
+            File dir = new File(appContext.getFilesDir(), "logs");
+            dir.mkdirs();
+            File f = new File(dir, "llama-status.log");
+            return new OutputStreamWriter(new FileOutputStream(f, false), Charset.forName("UTF-8"));
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private void runStatusPoller() {
+        Writer slog = openStatusLog();
+        CoreLogWriter.writeLine(slog, "poller start");
+        boolean wasBusy = false;
+        long busyStart = 0L;
+        long lastBusyLog = 0L;
+        boolean firstTokenLogged = false;
+        while (polling && !stopping) {
+            SlotSnapshot s = pollSlots();
+            long now = System.currentTimeMillis();
+            if (s != null) {
+                slotPolled = true;
+                slotProcessing = s.processing;
+                slotNCtx = s.nCtx;
+                slotPromptTokens = s.promptTokens;
+                slotPromptProcessed = s.promptProcessed;
+                slotCached = s.cached;
+                slotDecoded = s.decoded;
+                slotHasNext = s.hasNext;
+                slotUpdatedAt = now;
+                if (s.processing && !wasBusy) {
+                    busyStart = now;
+                    lastBusyLog = 0L;
+                    firstTokenLogged = false;
+                    CoreLogWriter.writeLine(slog, "slot busy: promptTokens=" + s.promptTokens
+                            + " processed=" + s.promptProcessed + " cached=" + s.cached
+                            + " nCtx=" + s.nCtx);
+                }
+                if (s.processing && now - lastBusyLog >= 2000L) {
+                    lastBusyLog = now;
+                    CoreLogWriter.writeLine(slog, "  t=" + ((now - busyStart) / 1000L) + "s promptTokens="
+                            + s.promptTokens + " processed=" + s.promptProcessed + " cached=" + s.cached
+                            + " decoded=" + s.decoded);
+                }
+                if (s.processing && s.decoded > 0 && !firstTokenLogged) {
+                    firstTokenLogged = true;
+                    CoreLogWriter.writeLine(slog, "  first token after " + ((now - busyStart) / 1000L)
+                            + "s (promptTokens=" + s.promptTokens + " processed=" + s.promptProcessed
+                            + " cached=" + s.cached + ")");
+                }
+                if (!s.processing && wasBusy) {
+                    CoreLogWriter.writeLine(slog, "slot idle after " + ((now - busyStart) / 1000L)
+                            + "s (decoded=" + s.decoded + ")");
+                }
+                wasBusy = s.processing;
+            }
+            try {
+                // Fast polling while a request is processed; gentle polling while idle (the /slots
+                // payload still carries the previous prompt text, so avoid hammering it).
+                Thread.sleep(s != null && s.processing ? 500L : 1500L);
+            } catch (InterruptedException ie) {
+                break;
+            }
+        }
+        CoreLogWriter.writeLine(slog, "poller stop");
+        CoreLogWriter.closeQuietly(slog);
+    }
+
+    /** GET http://127.0.0.1:8080/slots and parse slot 0 (v1.2.0 server_slot::to_json fields). */
+    private static SlotSnapshot pollSlots() {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("http://" + NanbeigeModel.LOCAL_HOST + ":" + NanbeigeModel.LOCAL_PORT + "/slots");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(400);
+            conn.setReadTimeout(800);
+            conn.setInstanceFollowRedirects(false);
+            if (conn.getResponseCode() != 200) {
+                return null;
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(8192);
+            try (InputStream in = conn.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                    if (bos.size() > 2000000) {
+                        break;
+                    }
+                }
+            }
+            JSONArray arr = new JSONArray(new String(bos.toByteArray(), Charset.forName("UTF-8")));
+            if (arr.length() == 0) {
+                return null;
+            }
+            JSONObject s = arr.getJSONObject(0);
+            SlotSnapshot snap = new SlotSnapshot();
+            snap.processing = s.optBoolean("is_processing", false);
+            snap.nCtx = s.optInt("n_ctx", 0);
+            snap.promptTokens = s.optInt("n_prompt_tokens", 0);
+            snap.promptProcessed = s.optInt("n_prompt_tokens_processed", 0);
+            snap.cached = s.optInt("n_prompt_tokens_cache", 0);
+            JSONArray nt = s.optJSONArray("next_token");
+            if (nt != null && nt.length() > 0) {
+                JSONObject o = nt.getJSONObject(0);
+                snap.decoded = o.optInt("n_decoded", 0);
+                snap.hasNext = o.optBoolean("has_next_token", false);
+            }
+            return snap;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     private boolean waitForHealth(Process proc) {

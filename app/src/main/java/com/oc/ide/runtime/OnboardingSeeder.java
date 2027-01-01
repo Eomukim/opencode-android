@@ -224,10 +224,12 @@ public final class OnboardingSeeder {
             JSONObject settings = new JSONObject();
             settings.put("baseURL", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_BASE_URL);
             settings.put("apiKey", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_API_KEY);
-            // Local 3B inference can be slow on a phone: never time out a request.
+            // Local 3B inference can be slow on a phone: never time out a request overall, and keep
+            // the header timeout off. r5: a 30-minute no-data chunk timeout is the only backstop so a
+            // truly dead stream eventually fails with a visible error instead of waiting forever.
             settings.put("timeout", false);
             settings.put("headerTimeout", false);
-            settings.put("chunkTimeout", false);
+            settings.put("chunkTimeout", 1800000);
             fresh.put("settings", settings);
             JSONObject models = new JSONObject();
             JSONObject model = new JSONObject();
@@ -288,7 +290,7 @@ public final class OnboardingSeeder {
     }
 
     /**
-     * r4 extreme-speed config hardening for the single (-np 1) local llama-server slot.
+     * r4/r5 local-model config hardening for the single (-np 1) local llama-server slot.
      *
      * OpenCode v2.7.0 runs hidden background agents on the same local model. Verified in the
      * bundled v2.7.0 binary (chunk-dy4vrger config/agent plugin + SessionTitle.selectTitle):
@@ -299,7 +301,12 @@ public final class OnboardingSeeder {
      *     first message is sent, delaying the real answer.
      *   - `warming` stays explicitly false (default) so no transient warm-up requests are sent.
      *
-     * Schema-valid per https://opencode.ai/config.json (agents.*.disabled: boolean, warming: boolean).
+     * r5 adds: `default_agent` = "build" when unset (normal full-access agent), `tool_output`
+     * limits (12000 bytes / 400 lines) sized for the 16K local window, and keeps the provider's
+     * 30-minute chunkTimeout backstop.
+     *
+     * Schema-valid per https://opencode.ai/config.json (agents.*.disabled: boolean, warming: boolean,
+     * default_agent: string, tool_output.max_bytes/max_lines: integer > 0).
      */
     private static boolean ensureLocalSpeedTuning(JSONObject root) {
         try {
@@ -332,6 +339,33 @@ public final class OnboardingSeeder {
                 if (legacyAgent.length() == 0) {
                     root.remove("agent");
                 }
+                dirty = true;
+            }
+
+            // r5: default to OpenCode's normal full-access primary agent ("build") when the user
+            // has not chosen a default agent, so a fresh session is not stuck in read-only Plan mode.
+            String defAgent = root.optString("default_agent", "").trim();
+            if (defAgent.isEmpty()) {
+                root.put("default_agent", "build");
+                dirty = true;
+            }
+
+            // r5: keep tool outputs small enough for the 16K local window. Content over these limits
+            // is still saved in full to a file whose path the tool returns.
+            JSONObject toolOutput = root.optJSONObject("tool_output");
+            if (toolOutput == null) {
+                toolOutput = new JSONObject();
+                root.put("tool_output", toolOutput);
+                dirty = true;
+            }
+            int maxBytes = toolOutput.optInt("max_bytes", 0);
+            if (maxBytes <= 0 || maxBytes > 12000) {
+                toolOutput.put("max_bytes", 12000);
+                dirty = true;
+            }
+            int maxLines = toolOutput.optInt("max_lines", 0);
+            if (maxLines <= 0 || maxLines > 400) {
+                toolOutput.put("max_lines", 400);
                 dirty = true;
             }
             return dirty;
