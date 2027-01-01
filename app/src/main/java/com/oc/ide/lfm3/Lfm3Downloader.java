@@ -1,4 +1,4 @@
-package com.oc.ide.nanbeige;
+package com.oc.ide.lfm3;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -9,19 +9,19 @@ import java.net.URL;
 import java.util.Locale;
 
 /**
- * Resumable direct downloader for the fixed Nanbeige GGUF from Hugging Face.
- * The optional HF Read token is only kept in memory for the lifetime of one
- * download attempt and is never persisted. Supports HTTP Range resume through
- * a sibling ".part" file and verifies the exact expected byte length.
+ * Resumable direct downloader for the fixed LFM3-1.7B-Uncensored GGUF from Hugging Face.
+ * The AtomicChat repo is public (gated=false), so NO Hugging Face token is ever requested,
+ * sent or stored. Supports HTTP Range resume through a sibling ".part" file and verifies
+ * the exact expected byte length before moving the file into its final place.
  */
-public final class NanbeigeDownloader {
+public final class Lfm3Downloader {
 
     public interface Listener {
         void onProgress(long downloaded, long total, long bytesPerSec, boolean resumed);
 
         void onComplete(File file);
 
-        /** gated=true means HTTP 401/403 (HF token / terms acceptance needed). */
+        /** gated=true means HTTP 401/403 (access refused - not expected for this public repo). */
         void onError(String message, boolean gated);
 
         void onCancelled();
@@ -53,19 +53,19 @@ public final class NanbeigeDownloader {
         }
     }
 
-    public void start(final File dest, final String token, final Listener listener) {
+    public void start(final File dest, final Listener listener) {
         cancelled = false;
         thread = new Thread(new Runnable() {
             @Override
             public void run() {
-                doDownload(dest, token, listener);
+                doDownload(dest, listener);
             }
-        }, "NanbeigeDownload");
+        }, "Lfm3Download");
         thread.setDaemon(true);
         thread.start();
     }
 
-    private void doDownload(File dest, String token, Listener listener) {
+    private void doDownload(File dest, Listener listener) {
         File part = new File(dest.getAbsolutePath() + ".part");
         HttpURLConnection conn = null;
         try {
@@ -74,16 +74,15 @@ public final class NanbeigeDownloader {
                 listener.onError("저장 폴더를 만들 수 없습니다: " + parent.getAbsolutePath(), false);
                 return;
             }
-            long existing = (part.isFile() && part.length() < NanbeigeModel.EXPECTED_SIZE) ? part.length() : 0L;
-            if (part.isFile() && part.length() > NanbeigeModel.EXPECTED_SIZE) {
+            long existing = (part.isFile() && part.length() < Lfm3Model.EXPECTED_SIZE) ? part.length() : 0L;
+            if (part.isFile() && part.length() > Lfm3Model.EXPECTED_SIZE) {
                 // Corrupt oversized partial file: start over.
                 part.delete();
                 existing = 0L;
             }
             boolean resumed = existing > 0L;
-            String url = NanbeigeModel.HF_URL;
+            String url = Lfm3Model.HF_URL;
             int redirects = 0;
-            boolean firstRequest = true;
             HttpURLConnection opened = null;
             while (true) {
                 if (cancelled) {
@@ -95,20 +94,11 @@ public final class NanbeigeDownloader {
                 c.setInstanceFollowRedirects(false);
                 c.setConnectTimeout(30000);
                 c.setReadTimeout(60000);
-                c.setRequestProperty("User-Agent", "NBCode-Android/2.7.0 (Nanbeige-Downloader)");
+                c.setRequestProperty("User-Agent", "LFCode-Android/2.7.0 (LFM3-Downloader)");
                 c.setRequestProperty("Accept", "*/*");
                 if (existing > 0L) {
                     c.setRequestProperty("Range", "bytes=" + existing + "-");
                 }
-                String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
-                // Only the initial huggingface.co request needs the token; the signed
-                // CDN redirect target must not receive it.
-                if (firstRequest && token != null && !token.isEmpty()
-                        && (host.equals("huggingface.co") || host.endsWith(".huggingface.co")
-                        || host.equals("hf.co") || host.endsWith(".hf.co"))) {
-                    c.setRequestProperty("Authorization", "Bearer " + token);
-                }
-                firstRequest = false;
                 opened = c;
                 activeConnection = c;
                 int code = c.getResponseCode();
@@ -134,15 +124,9 @@ public final class NanbeigeDownloader {
                 listener.onCancelled();
                 return;
             }
-            if (code == 401) {
-                listener.onError("HTTP 401 · Hugging Face 인증이 필요합니다.\n"
-                        + "이 모델은 gated 저장소입니다. 모델 페이지에서 로그인한 뒤 Read 토큰을 붙여넣거나,\n"
-                        + "이미 받아 둔 GGUF 파일을 아래 ‘파일 선택’으로 가져오세요.", true);
-                return;
-            }
-            if (code == 403) {
-                listener.onError("HTTP 403 · 접근이 허용되지 않았습니다.\n"
-                        + "모델 페이지에서 약관에 동의(Accept)했는지와 토큰 권한이 Read인지 확인하세요.", true);
+            if (code == 401 || code == 403) {
+                listener.onError("HTTP " + code + " · Hugging Face가 다운로드를 거부했습니다.\n"
+                        + "잠시 후 다시 시도하거나, 모델 페이지에서 이미 받아 둔 GGUF 파일을 ‘파일 선택’으로 가져오세요.", true);
                 return;
             }
             if (code == 416) {
@@ -167,12 +151,12 @@ public final class NanbeigeDownloader {
                 } catch (NumberFormatException ignored) {
                 }
             }
-            long total = (contentLength > 0) ? (existing + contentLength) : NanbeigeModel.EXPECTED_SIZE;
-            if (total != NanbeigeModel.EXPECTED_SIZE) {
+            long total = (contentLength > 0) ? (existing + contentLength) : Lfm3Model.EXPECTED_SIZE;
+            if (total != Lfm3Model.EXPECTED_SIZE) {
                 // Even if CDN reports a different total, the fixed model must be exact.
                 // Keep going with the known expected size for progress; the final byte
                 // check below is authoritative.
-                total = NanbeigeModel.EXPECTED_SIZE;
+                total = Lfm3Model.EXPECTED_SIZE;
             }
 
             long downloaded = existing;
@@ -200,11 +184,11 @@ public final class NanbeigeDownloader {
                     out.write(buf, 0, n);
                     downloaded += n;
                     windowBytes += n;
-                    if (downloaded > NanbeigeModel.EXPECTED_SIZE) {
+                    if (downloaded > Lfm3Model.EXPECTED_SIZE) {
                         out.close();
                         in.close();
                         part.delete();
-                        listener.onError("받은 용량이 예상 크기(" + NanbeigeModel.EXPECTED_SIZE_TEXT
+                        listener.onError("받은 용량이 예상 크기(" + Lfm3Model.EXPECTED_SIZE_TEXT
                                 + " bytes)를 넘었습니다. 파일을 지우고 다시 시도하세요.", false);
                         return;
                     }
@@ -238,9 +222,9 @@ public final class NanbeigeDownloader {
                 return;
             }
             long got = part.length();
-            if (got != NanbeigeModel.EXPECTED_SIZE) {
+            if (got != Lfm3Model.EXPECTED_SIZE) {
                 listener.onError("다운로드가 완료되지 않았습니다 (" + got + " / "
-                        + NanbeigeModel.EXPECTED_SIZE_TEXT + " bytes). 다시 누르면 이어받습니다.", false);
+                        + Lfm3Model.EXPECTED_SIZE_TEXT + " bytes). 다시 누르면 이어받습니다.", false);
                 return;
             }
             if (dest.exists() && !dest.delete()) {
@@ -251,7 +235,7 @@ public final class NanbeigeDownloader {
                 listener.onError("받은 파일을 최종 위치로 옮기지 못했습니다: " + dest.getAbsolutePath(), false);
                 return;
             }
-            listener.onProgress(NanbeigeModel.EXPECTED_SIZE, NanbeigeModel.EXPECTED_SIZE, speed, resumed);
+            listener.onProgress(Lfm3Model.EXPECTED_SIZE, Lfm3Model.EXPECTED_SIZE, speed, resumed);
             listener.onComplete(dest);
         } catch (IOException e) {
             if (cancelled) {
@@ -259,7 +243,7 @@ public final class NanbeigeDownloader {
             } else {
                 long partLen = part.isFile() ? part.length() : 0L;
                 listener.onError("네트워크 오류: " + e.getMessage()
-                        + (partLen > 0 ? "\n받은 용량 " + NanbeigeModel.humanBytes(partLen)
+                        + (partLen > 0 ? "\n받은 용량 " + Lfm3Model.humanBytes(partLen)
                         + " · 다시 누르면 이어받습니다." : ""), false);
             }
         } catch (Throwable t) {

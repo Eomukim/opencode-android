@@ -80,7 +80,7 @@ public final class OnboardingSeeder {
             seedBundledAgentsMd(appContext, agentsFile);
 
             // 3. Ensure ~/.config/opencode/opencode.json loads AGENTS.md + rules/*.md
-            //    and registers the local NBCode llama-server provider/default model.
+            //    and registers the local LFCode llama-server provider/default model.
             ensureOpenCodeConfigJson(appContext, ocConfigDir, agentsFile);
 
             // 4. Ensure ~/.gitconfig trusts Android shared storage (/sdcard/*)
@@ -168,7 +168,7 @@ public final class OnboardingSeeder {
                 skillPaths.put(skillsDirPath);
                 dirty = true;
             }
-            if (ensureLocalNanbeigeProvider(root)) {
+            if (ensureLocalLfm3Provider(root)) {
                 dirty = true;
             }
             if (ensureLocalSpeedTuning(root)) {
@@ -184,22 +184,25 @@ public final class OnboardingSeeder {
 
     /**
      * Registers (and keeps up to date) the local OpenAI-compatible provider pointing at the
-     * bundled llama-server (http://127.0.0.1:8080/v1) with the fixed Nanbeige model, makes it
-     * OpenCode's ONLY visible provider/model, and migrates an r1 opencode.json automatically.
+     * bundled llama-server (http://127.0.0.1:8080/v1) with the fixed LFM3-1.7B-Uncensored model,
+     * makes it OpenCode's ONLY visible provider/model, and migrates older opencode.json files
+     * automatically (r1 legacy provider entry, r2-r5 Nanbeige model entries).
      *
      * r1 wrote the deprecated "provider" block with options.chunkTimeout=false. OpenCode v2.7.0
      * validates the legacy ProviderConfig.chunkTimeout as a number >= 0 (only timeout and
      * headerTimeout accept false), so the whole nbcode-local entry failed validation and was
-     * silently dropped - which is why Nanbeige never appeared in the model selector.
+     * silently dropped from the model selector.
      * r2 writes the v2.7.0 "providers" format (Config.ProviderEncoded), whose settings schema
      * accepts false for timeout/headerTimeout/chunkTimeout, removes the stale legacy entry,
      * sets "enabled_providers": ["nbcode-local"] so every cloud provider is denied by policy,
-     * and pins model + small_model to nbcode-local/nanbeige4.3-3b-uncensored.
+     * and pins model + small_model to nbcode-local/lfm3-1.7b-uncensored.
+     * r6 replaces the whole provider entry with the LFM3 model definition, so any stale
+     * nanbeige4.3-3b-uncensored model entry from r2-r5 is dropped cleanly.
      */
-    private static boolean ensureLocalNanbeigeProvider(JSONObject root) {
+    private static boolean ensureLocalLfm3Provider(JSONObject root) {
         try {
             boolean dirty = false;
-            final String providerId = com.oc.ide.nanbeige.NanbeigeModel.PROVIDER_ID;
+            final String providerId = com.oc.ide.lfm3.Lfm3Model.PROVIDER_ID;
 
             // 1. Drop the stale r1 legacy provider entry (deprecated "provider" key).
             JSONObject legacy = root.optJSONObject("provider");
@@ -219,22 +222,22 @@ public final class OnboardingSeeder {
                 dirty = true;
             }
             JSONObject fresh = new JSONObject();
-            fresh.put("name", "NBCode Local (Nanbeige4.3-3B-Uncensored)");
-            fresh.put("package", com.oc.ide.nanbeige.NanbeigeModel.PROVIDER_PACKAGE);
+            fresh.put("name", com.oc.ide.lfm3.Lfm3Model.PROVIDER_LABEL);
+            fresh.put("package", com.oc.ide.lfm3.Lfm3Model.PROVIDER_PACKAGE);
             JSONObject settings = new JSONObject();
-            settings.put("baseURL", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_BASE_URL);
-            settings.put("apiKey", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_API_KEY);
-            // Local 3B inference can be slow on a phone: never time out a request overall, and keep
-            // the header timeout off. r5: a 30-minute no-data chunk timeout is the only backstop so a
-            // truly dead stream eventually fails with a visible error instead of waiting forever.
+            settings.put("baseURL", com.oc.ide.lfm3.Lfm3Model.LOCAL_BASE_URL);
+            settings.put("apiKey", com.oc.ide.lfm3.Lfm3Model.LOCAL_API_KEY);
+            // Local inference can be slow on a phone: never time out a request overall, and keep
+            // the header timeout off. r5/r6: a 30-minute no-data chunk timeout is the only backstop
+            // so a truly dead stream eventually fails with a visible error instead of waiting forever.
             settings.put("timeout", false);
             settings.put("headerTimeout", false);
             settings.put("chunkTimeout", 1800000);
             fresh.put("settings", settings);
             JSONObject models = new JSONObject();
             JSONObject model = new JSONObject();
-            model.put("modelID", com.oc.ide.nanbeige.NanbeigeModel.MODEL_ID);
-            model.put("name", com.oc.ide.nanbeige.NanbeigeModel.DISPLAY_NAME);
+            model.put("modelID", com.oc.ide.lfm3.Lfm3Model.MODEL_ID);
+            model.put("name", com.oc.ide.lfm3.Lfm3Model.DISPLAY_NAME);
             JSONObject capabilities = new JSONObject();
             capabilities.put("tools", true);
             JSONArray capIn = new JSONArray();
@@ -245,10 +248,10 @@ public final class OnboardingSeeder {
             capabilities.put("output", capOut);
             model.put("capabilities", capabilities);
             JSONObject limit = new JSONObject();
-            limit.put("context", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_CONTEXT);
-            limit.put("output", com.oc.ide.nanbeige.NanbeigeModel.LOCAL_MAX_OUTPUT);
+            limit.put("context", com.oc.ide.lfm3.Lfm3Model.LOCAL_CONTEXT);
+            limit.put("output", com.oc.ide.lfm3.Lfm3Model.LOCAL_MAX_OUTPUT);
             model.put("limit", limit);
-            models.put(com.oc.ide.nanbeige.NanbeigeModel.MODEL_ID, model);
+            models.put(com.oc.ide.lfm3.Lfm3Model.MODEL_ID, model);
             fresh.put("models", models);
 
             JSONObject existing = providers.optJSONObject(providerId);
@@ -273,7 +276,7 @@ public final class OnboardingSeeder {
             }
 
             // 4. Pin the default model (and title/small model) to the only allowed provider.
-            String ref = com.oc.ide.nanbeige.NanbeigeModel.MODEL_REF;
+            String ref = com.oc.ide.lfm3.Lfm3Model.MODEL_REF;
             if (!ref.equals(root.optString("model", ""))) {
                 root.put("model", ref);
                 dirty = true;
@@ -284,7 +287,7 @@ public final class OnboardingSeeder {
             }
             return dirty;
         } catch (Exception e) {
-            Log.w(TAG, "ensureLocalNanbeigeProvider notice: " + e.getMessage());
+            Log.w(TAG, "ensureLocalLfm3Provider notice: " + e.getMessage());
             return false;
         }
     }

@@ -1,5 +1,7 @@
 # OpenCode Android Agent Rules
 
+Always respond to the user in Korean (한국어) unless the user explicitly asks for another language.
+
 Native Android (ARM64, Bionic libc, no PRoot/glibc/Docker/bwrap). Keep answers short.
 
 ## Paths

@@ -22,7 +22,7 @@ required = [
     "assets/runtime/bin/xdg-open",
     "assets/runtime/certs/ca-certificates.crt",
     "assets/runtime/seed/AGENTS.md",
-    "assets/runtime/seed/nanbeige_chat_template.jinja",
+    "assets/runtime/seed/lfm3_chat_template.jinja",
     "assets/runtime/manifest.json",
     "assets/web/__oc_android_boot.js",
     "assets/web/__oc_plugins_catalog.json",
@@ -81,7 +81,7 @@ with zipfile.ZipFile(apk, "r") as z:
         sys.exit("[verify] FAIL bin/opencode-pty sha256 mismatch in manifest.json")
     print("[verify] Pure Bionic ARM64 bin/opencode-pty ok (%d bytes, sha256=%s...)" % (len(pty_bytes), pty_sha[:16]))
 
-    # 3b. Verify bundled Pure Bionic ARM64 llama-server (llama.cpp v1.2.0, Nanbeige support)
+    # 3b. Verify bundled Pure Bionic ARM64 llama-server (llama.cpp v1.2.0, LFM3 support)
     llama_bytes = z.read("assets/runtime/bin/llama-server")
     llama_sha = hashlib.sha256(llama_bytes).hexdigest()
     if llama_bytes[:4] != b"\x7fELF" or llama_bytes[4] != 2 or llama_bytes[18] != 0xb7:

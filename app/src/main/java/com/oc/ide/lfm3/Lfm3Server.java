@@ -1,4 +1,4 @@
-package com.oc.ide.nanbeige;
+package com.oc.ide.lfm3;
 
 import android.content.Context;
 import android.util.Log;
@@ -30,8 +30,9 @@ import org.json.JSONObject;
 
 /**
  * Supervises the bundled Pure Bionic ARM64 llama-server (llama.cpp v1.2.0 with
- * Nanbeige Looped-Transformer support) on 127.0.0.1:8080 when the fixed
- * Nanbeige4.3-3B-Uncensored Q4_K_M model file is present.
+ * LFM3 tri-hybrid support: 13 gated short-convolution recurrent layers + 5 sliding-window
+ * attention layers + 6 global attention layers) on 127.0.0.1:8080 when the fixed
+ * LFM3-1.7B-Uncensored-AD-Q4_K_M.gguf model file is present.
  *
  * Startup happens on a background thread, /health is polled with a bounded
  * timeout, and both stdout and stderr (redirectErrorStream) are streamed into
@@ -41,32 +42,39 @@ import org.json.JSONObject;
  * A {@link Listener} is notified on the worker thread only after
  * GET http://127.0.0.1:8080/health answered HTTP 200 OK with status "ok".
  */
-public final class NanbeigeServer {
+public final class Lfm3Server {
 
-    private static final String TAG = "NanbeigeServer";
+    private static final String TAG = "Lfm3Server";
     private static final long HEALTH_TIMEOUT_MS = 240000L;
     private static final long HEALTH_POLL_MS = 600L;
     private static final int RING_LINES = 200;
 
-    // ---- r4 extreme-speed tuning (every flag verified against llama.cpp v1.2.0 common/arg.cpp) ----
+    // ---- r6 LFM3-1.7B tuning (every flag verified against llama.cpp v1.2.0 common/arg.cpp + LFM3 sources) ----
     /**
      * Logical batch size for prompt processing (-b, default 2048). Must be a multiple of ubatch.
-     * r5: 1024 (== ubatch) so llama-server returns to its task loop after every 1024-token block
-     * and answers the /slots status poll (progress updates at least every block) and lowers the
-     * peak compute-buffer size for the 16K context.
+     * 1024 (== ubatch) so llama-server returns to its task loop after every 1024-token block and
+     * answers the /slots status poll (progress updates at least every block) while keeping the
+     * peak compute-buffer size small for the 16K context.
      */
     private static final int TUNED_BATCH = 1024;
     /** Physical micro-batch for prompt processing (-ub, default 512): fewer ubatch steps per prefill turn. */
     private static final int TUNED_UBATCH = 1024;
-    /** Minimum matching chunk (tokens) reused from cached prompt via KV shift (--cache-reuse, default 0=off). */
-    private static final int TUNED_CACHE_REUSE = 256;
     /**
      * Hard cap on <think> tokens per reasoning block (--reasoning-budget, -1 = unlimited).
-     * r5: 384 (was 768 in r4). On a phone the looped 3B model decodes a few tokens per second, so
-     * 768 thinking tokens delayed the first answer by minutes; 384 keeps visible thinking while
-     * roughly halving that wait.
+     * llama-server forces the LFM3 template's closing </think> tag (vocab token 124902) once the
+     * budget is hit, so the small model cannot loop inside one think block. 384 keeps visible
+     * reasoning while bounding the wait before the first answer token.
      */
     private static final int TUNED_REASONING_BUDGET = 384;
+    /**
+     * LiquidAI's recommended sampling defaults for LFM3-1.7B (base model generation_config.json:
+     * temperature 0.1, top_k 50, repetition_penalty 1.1, no top_p truncation). llama-server uses
+     * these whenever an OpenAI-compatible request does not send its own sampling fields; an
+     * explicit request value still overrides them. Keeps tool-call/code output focused.
+     */
+    private static final String TUNED_TEMPERATURE = "0.1";
+    private static final int TUNED_TOP_K = 50;
+    private static final String TUNED_REPEAT_PENALTY = "1.1";
     /** r3-proven thread count used only by the last-resort baseline fallback. */
     private static final int BASELINE_THREADS = 4;
 
@@ -113,11 +121,11 @@ public final class NanbeigeServer {
     private final Object ringLock = new Object();
     private final ArrayDeque<String> ring = new ArrayDeque<>();
 
-    public NanbeigeServer(Context context, RuntimeManager runtime) {
+    public Lfm3Server(Context context, RuntimeManager runtime) {
         this(context, runtime, null);
     }
 
-    public NanbeigeServer(Context context, RuntimeManager runtime, Listener listener) {
+    public Lfm3Server(Context context, RuntimeManager runtime, Listener listener) {
         this.appContext = context.getApplicationContext();
         this.runtime = runtime;
         this.listener = listener;
@@ -210,7 +218,7 @@ public final class NanbeigeServer {
         status = STATUS_STARTING;
         lastError = null;
         lastLogLine = "";
-        worker = new Thread(this::run, "NanbeigeServerThread");
+        worker = new Thread(this::run, "Lfm3ServerThread");
         worker.setDaemon(true);
         worker.start();
     }
@@ -248,12 +256,12 @@ public final class NanbeigeServer {
                 return;
             }
 
-            File model = NanbeigeModel.findReadyModel(appContext);
+            File model = Lfm3Model.findReadyModel(appContext);
             if (model == null) {
                 status = STATUS_NO_MODEL;
-                lastError = "모델 파일을 찾을 수 없습니다: " + NanbeigeModel.FILE_NAME
-                        + " (" + NanbeigeModel.EXPECTED_SIZE_TEXT + " bytes)";
-                Log.i(TAG, "Nanbeige model not found; local llama-server stays off");
+                lastError = "모델 파일을 찾을 수 없습니다: " + Lfm3Model.FILE_NAME
+                        + " (" + Lfm3Model.EXPECTED_SIZE_TEXT + " bytes)";
+                Log.i(TAG, "LFM3 model not found; local llama-server stays off");
                 CoreLogWriter.writeLine(log, "model not found; llama-server not started");
                 return;
             }
@@ -317,12 +325,12 @@ public final class NanbeigeServer {
                     ready = true;
                     status = STATUS_READY;
                     lastError = null;
-                    lastLogLine = "llama-server ready on http://" + NanbeigeModel.LOCAL_HOST + ":"
-                            + NanbeigeModel.LOCAL_PORT;
-                    Log.i(TAG, "llama-server ready on http://" + NanbeigeModel.LOCAL_HOST + ":"
-                            + NanbeigeModel.LOCAL_PORT);
+                    lastLogLine = "llama-server ready on http://" + Lfm3Model.LOCAL_HOST + ":"
+                            + Lfm3Model.LOCAL_PORT;
+                    Log.i(TAG, "llama-server ready on http://" + Lfm3Model.LOCAL_HOST + ":"
+                            + Lfm3Model.LOCAL_PORT);
                     CoreLogWriter.writeLine(log, "llama-server ready on http://"
-                            + NanbeigeModel.LOCAL_HOST + ":" + NanbeigeModel.LOCAL_PORT);
+                            + Lfm3Model.LOCAL_HOST + ":" + Lfm3Model.LOCAL_PORT);
                     startStatusPoller();
                     if (listener != null) {
                         try {
@@ -407,11 +415,11 @@ public final class NanbeigeServer {
         cmd.add("-m");
         cmd.add(model.getAbsolutePath());
         cmd.add("--host");
-        cmd.add(NanbeigeModel.LOCAL_HOST);
+        cmd.add(Lfm3Model.LOCAL_HOST);
         cmd.add("--port");
-        cmd.add(String.valueOf(NanbeigeModel.LOCAL_PORT));
+        cmd.add(String.valueOf(Lfm3Model.LOCAL_PORT));
         cmd.add("-c");
-        cmd.add(String.valueOf(NanbeigeModel.LOCAL_CONTEXT));
+        cmd.add(String.valueOf(Lfm3Model.LOCAL_CONTEXT));
         cmd.add("--jinja");
         if (useBaselineFlags) {
             // Exact r3-proven command (last-resort fallback only).
@@ -436,19 +444,33 @@ public final class NanbeigeServer {
         cmd.add("-fa");
         cmd.add("on");
         if (!useBaselineFlags) {
-            // Reuse matching middle chunks of the cached prompt (OpenCode's long system prompt + tool
-            // schemas) via KV shifting instead of re-prefilling them from scratch.
-            cmd.add("--cache-reuse");
-            cmd.add(String.valueOf(TUNED_CACHE_REUSE));
+            // NOTE (r6): --cache-reuse (KV-shift chunk reuse) is deliberately NOT passed for LFM3.
+            // Verified in llama.cpp v1.2.0: llama_memory_can_shift() is false for the LFM3
+            // hybrid-iswa context (SWA cache size 1,280 vs base cache 16,384 with swa_full=false),
+            // so llama-server would auto-disable --cache-reuse with a warning. Prompt-prefix reuse
+            // instead comes from llama-server's automatic hybrid context checkpoints (default 32).
             // Keep prompt caching explicitly on (llama-server default).
             cmd.add("--cache-prompt");
-            // Return <think>…</think> as OpenAI delta.reasoning_content (streamed while thinking).
+            // LFM3's chat template is byte-identical to llama.cpp's tested models/templates/LFM3.jinja:
+            // <think>…</think> reasoning (parsed by the Qwen3-coder PEG parser) is streamed as OpenAI
+            // delta.reasoning_content in deepseek format.
             cmd.add("--reasoning-format");
             cmd.add("deepseek");
-            // Thinking stays ON (user wants to see it), but bounded so a 3B model cannot burn minutes
-            // inside one <think> block: once the budget is hit llama-server forces </think>.
+            // Thinking stays ON, bounded so the model cannot loop inside one <think> block:
+            // once the budget is hit llama-server forces the closing </think> token.
             cmd.add("--reasoning-budget");
             cmd.add(String.valueOf(TUNED_REASONING_BUDGET));
+            // LiquidAI LFM3-1.7B recommended sampling defaults (see TUNED_* docs above).
+            cmd.add("--temp");
+            cmd.add(TUNED_TEMPERATURE);
+            cmd.add("--top-k");
+            cmd.add(String.valueOf(TUNED_TOP_K));
+            cmd.add("--top-p");
+            cmd.add("1.0");
+            cmd.add("--min-p");
+            cmd.add("0.0");
+            cmd.add("--repeat-penalty");
+            cmd.add(TUNED_REPEAT_PENALTY);
         }
         if (!useBaselineFlags) {
             // r5: expose GET /slots (v1.2.0 default is already enabled; pinned explicitly) so the
@@ -459,7 +481,7 @@ public final class NanbeigeServer {
         cmd.add("-np");
         cmd.add("1");
         cmd.add("-a");
-        cmd.add(NanbeigeModel.MODEL_ID);
+        cmd.add(Lfm3Model.MODEL_ID);
         if (useBundledTemplate) {
             File tpl = bundledTemplateFile();
             if (tpl != null && tpl.isFile()) {
@@ -621,9 +643,9 @@ public final class NanbeigeServer {
         }
     }
 
-    /** Official Nanbeige chat template bundled in assets/runtime/seed (fallback only). */
+    /** Official LFM3 chat template bundled in assets/runtime/seed (fallback only). */
     private File bundledTemplateFile() {
-        return new File(runtime.getRuntimeDir(), "seed/nanbeige_chat_template.jinja");
+        return new File(runtime.getRuntimeDir(), "seed/lfm3_chat_template.jinja");
     }
 
     // ------------------------------------------------------------------------------------------
@@ -645,7 +667,7 @@ public final class NanbeigeServer {
             return;
         }
         polling = true;
-        Thread t = new Thread(this::runStatusPoller, "NanbeigeStatusPoller");
+        Thread t = new Thread(this::runStatusPoller, "Lfm3StatusPoller");
         t.setDaemon(true);
         t.start();
     }
@@ -723,7 +745,7 @@ public final class NanbeigeServer {
     private static SlotSnapshot pollSlots() {
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://" + NanbeigeModel.LOCAL_HOST + ":" + NanbeigeModel.LOCAL_PORT + "/slots");
+            URL url = new URL("http://" + Lfm3Model.LOCAL_HOST + ":" + Lfm3Model.LOCAL_PORT + "/slots");
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(400);
@@ -790,7 +812,7 @@ public final class NanbeigeServer {
     private static boolean probeHealth() {
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://" + NanbeigeModel.LOCAL_HOST + ":" + NanbeigeModel.LOCAL_PORT + "/health");
+            URL url = new URL("http://" + Lfm3Model.LOCAL_HOST + ":" + Lfm3Model.LOCAL_PORT + "/health");
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(500);
@@ -838,7 +860,7 @@ public final class NanbeigeServer {
                 }
             } catch (Throwable ignored) {
             }
-        }, "NanbeigeLogThread");
+        }, "Lfm3LogThread");
         t.setDaemon(true);
         t.start();
     }

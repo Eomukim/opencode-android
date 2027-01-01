@@ -3,6 +3,26 @@
   if (window.__OC_ANDROID_BOOTED__) return;
   window.__OC_ANDROID_BOOTED__ = true;
 
+  // r6: migrate persisted OpenCode UI state (WebView localStorage) from the old Nanbeige model
+  // id/name to LFM3 before the web app hydrates. opencode.json itself is migrated natively by
+  // OnboardingSeeder; this covers last-selected model / provider / composer state in localStorage.
+  try {
+    var OLD_MODEL_ID = "nanbeige4.3-3b-uncensored";
+    var NEW_MODEL_ID = "lfm3-1.7b-uncensored";
+    var OLD_MODEL_NAME = "Nanbeige4.3-3B-Uncensored";
+    var NEW_MODEL_NAME = "LFM3-1.7B-Uncensored";
+    for (var mkIdx = 0; mkIdx < localStorage.length; mkIdx++) {
+      var mk = localStorage.key(mkIdx);
+      if (!mk) continue;
+      var mv = localStorage.getItem(mk);
+      if (!mv) continue;
+      var nv = mv;
+      if (nv.indexOf(OLD_MODEL_ID) !== -1) nv = nv.split(OLD_MODEL_ID).join(NEW_MODEL_ID);
+      if (nv.indexOf(OLD_MODEL_NAME) !== -1) nv = nv.split(OLD_MODEL_NAME).join(NEW_MODEL_NAME);
+      if (nv !== mv) localStorage.setItem(mk, nv);
+    }
+  } catch (e) {}
+
   var bridgeToken = typeof window.__OC_BRIDGE_TOKEN__ === "string" ? window.__OC_BRIDGE_TOKEN__ : "";
   try {
     delete window.__OC_BRIDGE_TOKEN__;
@@ -1541,18 +1561,22 @@
   }
 
   // ---------------------------------------------------------------------------
-  // r5: live local-model status pill (prefill progress -> thinking -> done / error).
+  // r5/r6: live local-model status pill (prefill progress -> thinking -> done / error).
   //
   // OpenCode's timeline only shows a plain "작업 중" shimmer while it waits for
   // the first streamed part of an assistant message. On a phone the local
-  // llama-server (3B Looped Transformer on CPU) can spend minutes in prompt
-  // processing before that first token arrives, so the app looked frozen.
+  // llama-server can spend a long time in prompt processing before that first
+  // token arrives, so the app looked frozen.
   // This overlay reads the real llama-server /slots progress through the
   // Android bridge and shows:
   //   - while waiting for the first part: "프롬프트 처리 중 · N초 · M토큰"
-  //     (or "모델 준비 중 · N초", or the exact llama-server error line)
+  //     (or "요청 준비 중 · N초", "모델 준비 중 · N초", or the exact llama-server error line)
+  //   - while the server decodes: "응답 생성 중 · N초"
   //   - while reasoning streams: "생각하는 중 · N초"
   //   - after reasoning: "생각 완료 · N초" for 3.6 s
+  // r6 fixes the r5 bug where the "작업 중" working shimmer never matched (its textContent
+  // is duplicated three times inside the shimmer node; see shimmerLabelOf) and adds a
+  // server-`/slots`-busy fallback so the pill shows even when the DOM cannot be read.
   // It is a fixed, pointer-events:none node appended to <body>; it never
   // mutates SolidJS nodes or their text.
   // ---------------------------------------------------------------------------
@@ -1675,6 +1699,21 @@
     if (el.getAttribute("data-show") !== showAttr) el.setAttribute("data-show", showAttr);
   }
 
+  // r6: OpenCode's text-shimmer node renders its own label inside THREE child spans
+  // (char-base, char-shimmer, sweep-text), so textContent is e.g. "작업 중작업 중작업 중".
+  // r5 compared textContent === "작업중" and therefore NEVER matched the visible "작업 중"
+  // shimmer, which is why the pill stayed invisible. The shimmer root also carries
+  // aria-label="작업 중" — read that first and accept prefix matches on the normalized text.
+  function shimmerLabelOf(el) {
+    try {
+      var raw = el && el.getAttribute ? (el.getAttribute("aria-label") || "") : "";
+      if (!raw) raw = (el && el.textContent) || "";
+      return raw.replace(/\s+/g, "").toLowerCase();
+    } catch (e) {
+      return "";
+    }
+  }
+
   function isThinkingActiveInDom() {
     try {
       // Primary: an active (streaming) reasoning block's trigger label.
@@ -1685,7 +1724,7 @@
       // "생각 정리 중" (gathering thoughts) deliberately does NOT match.
       var act = document.querySelectorAll('[data-component="text-shimmer"][data-active="true"]');
       for (var i = 0; i < act.length; i++) {
-        var t = (act[i].textContent || "").replace(/\s+/g, "").toLowerCase();
+        var t = shimmerLabelOf(act[i]);
         if (!t) continue;
         if (t.indexOf("생각중") === 0 || t.indexOf("thinking") === 0 || t.indexOf("思考中") === 0
           || t.indexOf("考え中") === 0 || t.indexOf("考えています") === 0) return true;
@@ -1700,9 +1739,11 @@
     try {
       var act = document.querySelectorAll('[data-component="text-shimmer"][data-active="true"]');
       for (var i = 0; i < act.length; i++) {
-        var t = (act[i].textContent || "").replace(/\s+/g, "").toLowerCase();
+        if (act[i].closest && act[i].closest('[data-component="reasoning-part"]')) continue;
+        var t = shimmerLabelOf(act[i]);
         if (!t) continue;
-        if (t === "작업중" || t === "working" || t === "工作中" || t === "作業中" || t === "작업 중") return true;
+        if (t.indexOf("작업중") === 0 || t.indexOf("working") === 0 || t.indexOf("工作中") === 0
+          || t.indexOf("作業中") === 0 || t.indexOf("作業中") === 0) return true;
       }
     } catch (e) {}
     return false;
@@ -1763,8 +1804,31 @@
     var st = statusTimer;
     if (!st) return;
     var now = Date.now();
+    var ls = queryLlamaStatus();
+    var errText = llamaErrorText(ls);
+    if (errText) {
+      showStatusError(st, now, errText);
+      return;
+    }
+
     var activeThink = isThinkingActiveInDom();
     var activeWork = !activeThink && isWorkingActiveInDom();
+
+    // r6 fallback: the native /slots snapshot is authoritative. Even if the timeline DOM cannot
+    // be read (or shows nothing yet), the pill must be visible whenever llama-server is busy:
+    //   - busy + 0 decoded tokens  -> prefill timer ("프롬프트 처리 중 · N초 · M토큰")
+    //   - busy + decoding tokens   -> "응답 생성 중 · N초" (suppressed during the 3.6s done cooldown)
+    var srvBusy = !!(ls && ls.ready === true && ls.processing === true);
+    var srvDecoded = ls ? Number(ls.decoded || 0) : 0;
+    if (!activeThink && !activeWork && srvBusy) {
+      if (st.phase === "thinking") {
+        // Let the normal thinking -> "생각 완료" transition happen on this tick.
+      } else if (st.phase === "done" && now - st.phaseStart < 3600) {
+        // Keep the "생각 완료 · N초" pill during its 3.6 s cooldown.
+      } else {
+        activeWork = true;
+      }
+    }
 
     // Debounce brief DOM flicker: keep the current phase for up to 3 ticks (~750 ms).
     if (activeThink) {
@@ -1781,11 +1845,6 @@
     }
 
     if (activeThink) {
-      var thinkErr = llamaErrorText(queryLlamaStatus());
-      if (thinkErr) {
-        showStatusError(st, now, thinkErr);
-        return;
-      }
       if (st.phase !== "thinking") {
         st.phase = "thinking";
         st.phaseStart = now;
@@ -1803,22 +1862,19 @@
         st.workOff = 0;
       }
       var wsecs = Math.max(0, Math.floor((now - st.phaseStart) / 1000));
-      var ls = queryLlamaStatus();
-      var werr = llamaErrorText(ls);
-      if (werr) {
-        showStatusError(st, now, werr);
-        return;
-      }
       var text = "프롬프트 처리 중 · " + wsecs + "초";
       if (ls && ls.ready === true) {
         var pTok = Number(ls.promptTokens || 0);
         var decoded = Number(ls.decoded || 0);
         if (decoded > 0) {
           text = "응답 생성 중 · " + wsecs + "초";
-        } else if (ls.processing === false && now - Number(ls.updatedAt || 0) < 5000) {
-          text = "모델 준비 중 · " + wsecs + "초";
+        } else if (ls.polled === true && ls.processing !== true) {
+          // Server is healthy but the request has not reached the single slot yet.
+          text = "요청 준비 중 · " + wsecs + "초";
+        } else {
+          text = "프롬프트 처리 중 · " + wsecs + "초";
+          if (pTok > 0) text += " · " + fmtCount(pTok) + "토큰";
         }
-        if (pTok > 0 && decoded === 0) text += " · " + fmtCount(pTok) + "토큰";
       } else if (ls && ls.ready === false) {
         text = "모델 준비 중 · " + wsecs + "초";
       }

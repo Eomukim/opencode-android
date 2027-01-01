@@ -187,7 +187,7 @@ public final class AndroidBridge {
         if (!isAuthorized(authToken)) {
             return "{}";
         }
-        return com.oc.ide.nanbeige.NanbeigeServer.bridgeStatusJson();
+        return com.oc.ide.lfm3.Lfm3Server.bridgeStatusJson();
     }
 
     @JavascriptInterface

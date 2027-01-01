@@ -1,4 +1,4 @@
-package com.oc.ide.nanbeige;
+package com.oc.ide.lfm3;
 
 import android.app.Activity;
 import android.content.ContentResolver;
@@ -15,14 +15,12 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
-import android.text.InputType;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -35,20 +33,20 @@ import java.io.InputStream;
 import java.util.Locale;
 
 /**
- * Strict startup gate for NBCode. The app can only enter OpenCode when BOTH:
- *  1. the exact-size Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf (2,574,808,416 bytes) is present, and
+ * Strict startup gate for LFCode. The app can only enter OpenCode when BOTH:
+ *  1. the exact-size LFM3-1.7B-Uncensored-AD-Q4_K_M.gguf (1,132,208,000 bytes) is present, and
  *  2. the bundled llama-server on 127.0.0.1:8080 is actually up (GET /health = HTTP 200 OK).
  *
- * Phase 1 (model missing): Hugging Face download with optional in-memory Read token,
- * re-check Download folders, or import a local .gguf via the system picker.
+ * Phase 1 (model missing): direct, token-free Hugging Face download (the AtomicChat repo is
+ * public / not gated), re-check Download folders, or import a local .gguf via the system picker.
  * There is NO "continue without the local model" bypass.
- * Phase 2 (model present): loading panel while llama-server loads the 2.57 GB model;
+ * Phase 2 (model present): loading panel while llama-server loads the 1.13 GB model;
  * on crash/timeout the gate stays on screen with the exit code, the last stderr lines
  * and a "다시 시도" button.
  */
-public final class NanbeigeSetupView {
+public final class Lfm3SetupView {
 
-    private static final String TAG = "NanbeigeSetupView";
+    private static final String TAG = "Lfm3SetupView";
 
     public static final int REQUEST_PICK_GGUF = 3001;
     public static final int REQUEST_STORAGE_PERM = 3002;
@@ -84,7 +82,6 @@ public final class NanbeigeSetupView {
     private final TextView statusView;
     private final TextView progressText;
     private final ProgressBar progressBar;
-    private final EditText tokenInput;
     private final Button downloadBtn;
     private final Button cancelBtn;
     private final Button recheckBtn;
@@ -101,7 +98,7 @@ public final class NanbeigeSetupView {
     private final TextView serverLogText;
     private final Button retryBtn;
 
-    private NanbeigeDownloader downloader;
+    private Lfm3Downloader downloader;
     private volatile boolean busy = false;
     private volatile boolean importing = false;
     private volatile boolean finished = false;
@@ -121,7 +118,7 @@ public final class NanbeigeSetupView {
         }
     };
 
-    public NanbeigeSetupView(Activity activity, Listener listener) {
+    public Lfm3SetupView(Activity activity, Listener listener) {
         this.activity = activity;
         this.ctx = activity.getApplicationContext();
         this.listener = listener;
@@ -141,18 +138,18 @@ public final class NanbeigeSetupView {
         int pad = dp(22);
         content.setPadding(pad, dp(28), pad, dp(36));
 
-        TextView title = textView("NBCode", 30, COLOR_TEXT, true);
+        TextView title = textView("LFCode", 30, COLOR_TEXT, true);
         title.setLetterSpacing(0.02f);
         content.addView(title);
-        TextView subtitle = textView("Nanbeige4.3-3B-Uncensored · 로컬 에이전트 설정", 14, COLOR_ACCENT, false);
+        TextView subtitle = textView("LFM3-1.7B-Uncensored · 로컬 에이전트 설정", 14, COLOR_ACCENT, false);
         subtitle.setPadding(0, dp(4), 0, dp(16));
         content.addView(subtitle);
 
         LinearLayout infoCard = card();
         infoCard.addView(textView("고정 모델 파일", 13, COLOR_ACCENT, true));
         TextView info = textView(
-                NanbeigeModel.FILE_NAME + "\n"
-                        + "정확한 크기 " + NanbeigeModel.EXPECTED_SIZE_TEXT + " bytes (약 2.57 GB)\n"
+                Lfm3Model.FILE_NAME + "\n"
+                        + "정확한 크기 " + Lfm3Model.EXPECTED_SIZE_TEXT + " bytes (약 1.13 GB)\n"
                         + "확인 위치: Download/Operit/models/llama/ · Download/ · 앱 내부 models/",
                 13, COLOR_SUB, false);
         info.setPadding(0, dp(6), 0, 0);
@@ -176,27 +173,13 @@ public final class NanbeigeSetupView {
         permissionCard.addView(permBtn);
         addWithMargin(content, permissionCard, 0, 0, 0, dp(14));
 
-        content.addView(sectionHeader("1 · Hugging Face에서 다운로드"));
-        TextView gated = textView(
-                "이 모델은 Hugging Face gated 저장소(hletrd/Nanbeige4.3-3B-Uncensored-GGUF)예요.\n"
-                        + "① ‘모델 페이지 열기’ → 로그인 → 약관 동의(Accept and get access)\n"
-                        + "② 토큰이 없거나 동의 전이면 HTTP 401/403이 나옵니다. Read 토큰을 넣으면 앱이 대신 받아요.\n"
-                        + "토큰은 이 화면에서만 쓰이고 저장되지 않아요.",
+        content.addView(sectionHeader("1 · Hugging Face에서 바로 다운로드"));
+        TextView direct = textView(
+                "공개 저장소(AtomicChat/LFM3-1.7B-Uncensored-GGUF)라서 Hugging Face 로그인이나 토큰 없이 바로 받을 수 있어요.\n"
+                        + "‘모델 다운로드’를 누르면 이어받기(재개)를 지원하며 바로 시작됩니다.\n"
+                        + "이미 받아 둔 파일이 있으면 아래 ‘다운로드 폴더 다시 확인’ 또는 ‘GGUF 파일 선택·가져오기’를 쓰세요.",
                 12, COLOR_SUB, false);
-        addWithMargin(content, gated, 0, 0, 0, dp(8));
-
-        tokenInput = new EditText(activity);
-        tokenInput.setHint("Hugging Face Read 토큰 (선택, hf_...)");
-        tokenInput.setHintTextColor(0xFF6D8689);
-        tokenInput.setTextColor(COLOR_TEXT);
-        tokenInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        tokenInput.setSingleLine(true);
-        tokenInput.setSaveEnabled(false);
-        tokenInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        tokenInput.setBackground(roundRect(0xFF0E1E21, 12, COLOR_CARD_STROKE, 1));
-        tokenInput.setPadding(dp(12), dp(10), dp(12), dp(10));
-        addWithMargin(content, tokenInput, 0, 0, 0, dp(10));
+        addWithMargin(content, direct, 0, 0, 0, dp(10));
 
         LinearLayout row1 = hRow();
         openPageBtn = button("모델 페이지 열기", 0xFF1C3337, COLOR_TEXT);
@@ -290,10 +273,10 @@ public final class NanbeigeSetupView {
         serverContent.setOrientation(LinearLayout.VERTICAL);
         serverContent.setPadding(pad, dp(28), pad, dp(36));
 
-        TextView sTitle = textView("NBCode", 30, COLOR_TEXT, true);
+        TextView sTitle = textView("LFCode", 30, COLOR_TEXT, true);
         sTitle.setLetterSpacing(0.02f);
         serverContent.addView(sTitle);
-        TextView sSub = textView("Nanbeige4.3-3B-Uncensored · 로컬 모델 서버 확인", 14, COLOR_ACCENT, false);
+        TextView sSub = textView("LFM3-1.7B-Uncensored · 로컬 모델 서버 확인", 14, COLOR_ACCENT, false);
         sSub.setPadding(0, dp(4), 0, dp(16));
         serverContent.addView(sSub);
 
@@ -319,8 +302,8 @@ public final class NanbeigeSetupView {
         serverElapsed.setPadding(0, dp(12), 0, 0);
         loadCard.addView(serverElapsed);
         TextView loadNote = textView(
-                "2.57 GB 모델을 메모리에 올려 /health가 200 OK를 반환할 때까지 기다립니다. "
-                        + "기기에 따라 1~3분 걸릴 수 있고, 준비되면 OpenCode가 자동으로 열립니다.",
+                "1.13 GB 모델을 메모리에 올려 /health가 200 OK를 반환할 때까지 기다립니다. "
+                        + "기기에 따라 수십 초~2분 걸릴 수 있고, 준비되면 OpenCode가 자동으로 열립니다.",
                 12, COLOR_SUB, false);
         loadNote.setPadding(0, dp(10), 0, 0);
         loadCard.addView(loadNote);
@@ -381,7 +364,7 @@ public final class NanbeigeSetupView {
             return;
         }
         refreshPermissionUi();
-        File ready = NanbeigeModel.findReadyModel(ctx);
+        File ready = Lfm3Model.findReadyModel(ctx);
         if (ready != null) {
             enterServerPhase(ready);
         } else {
@@ -391,7 +374,7 @@ public final class NanbeigeSetupView {
 
     /** True whenever the model file has the exact expected size (model gate only). */
     public static boolean hasModel(Context context) {
-        return NanbeigeModel.findReadyModel(context) != null;
+        return Lfm3Model.findReadyModel(context) != null;
     }
 
     private void showSetupUi() {
@@ -445,11 +428,11 @@ public final class NanbeigeSetupView {
             return;
         }
         String label;
-        if (NanbeigeServer.STATUS_LOADING.equals(status)) {
-            label = "모델 불러오는 중… (2.57 GB)";
-        } else if (NanbeigeServer.STATUS_STARTING.equals(status)) {
+        if (Lfm3Server.STATUS_LOADING.equals(status)) {
+            label = "모델 불러오는 중… (1.13 GB)";
+        } else if (Lfm3Server.STATUS_STARTING.equals(status)) {
             label = "llama-server 시작 중…";
-        } else if (NanbeigeServer.STATUS_READY.equals(status)) {
+        } else if (Lfm3Server.STATUS_READY.equals(status)) {
             label = "모델 서버 준비 완료";
         } else {
             label = "로컬 모델 서버 준비 중…";
@@ -508,10 +491,6 @@ public final class NanbeigeSetupView {
             }
         } catch (Throwable ignored) {
         }
-        try {
-            tokenInput.setText("");
-        } catch (Throwable ignored) {
-        }
     }
 
     public void dispose() {
@@ -533,7 +512,7 @@ public final class NanbeigeSetupView {
         }
         refreshPermissionUi();
         if (!busy && !serverPhase) {
-            File ready = NanbeigeModel.findReadyModel(ctx);
+            File ready = Lfm3Model.findReadyModel(ctx);
             if (ready != null) {
                 setStatus("모델 파일을 찾았습니다: " + ready.getAbsolutePath(), COLOR_OK);
                 enterServerPhase(ready);
@@ -546,28 +525,28 @@ public final class NanbeigeSetupView {
             return;
         }
         refreshPermissionUi();
-        if (NanbeigeModel.hasStorageAccess(ctx)) {
+        if (Lfm3Model.hasStorageAccess(ctx)) {
             setStatus("저장소 권한이 허용되었습니다.", COLOR_OK);
         } else {
             setStatus("저장소 권한이 아직 허용되지 않았어요. Download 폴더의 기존 모델을 읽으려면 권한이 필요합니다.", COLOR_WARN);
         }
-        File ready = NanbeigeModel.findReadyModel(ctx);
+        File ready = Lfm3Model.findReadyModel(ctx);
         if (ready != null && !busy && !serverPhase) {
             enterServerPhase(ready);
         }
     }
 
     private void refreshPermissionUi() {
-        boolean has = NanbeigeModel.hasStorageAccess(ctx);
+        boolean has = Lfm3Model.hasStorageAccess(ctx);
         permissionCard.setVisibility(has ? View.GONE : View.VISIBLE);
     }
 
     private void openModelPage() {
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(NanbeigeModel.HF_PAGE_URL));
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(Lfm3Model.HF_PAGE_URL));
             activity.startActivity(intent);
         } catch (Throwable t) {
-            setStatus("브라우저를 열 수 없습니다. 주소: " + NanbeigeModel.HF_PAGE_URL, COLOR_WARN);
+            setStatus("브라우저를 열 수 없습니다. 주소: " + Lfm3Model.HF_PAGE_URL, COLOR_WARN);
         }
     }
 
@@ -600,8 +579,7 @@ public final class NanbeigeSetupView {
         if (busy || finished || disposed || serverPhase) {
             return;
         }
-        final String token = tokenInput.getText() == null ? "" : tokenInput.getText().toString().trim();
-        final File dest = NanbeigeModel.downloadDestination(ctx);
+        final File dest = Lfm3Model.downloadDestination(ctx);
         File parent = dest.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
             setStatus("저장 폴더를 만들 수 없습니다: " + parent.getAbsolutePath(), COLOR_ERROR);
@@ -609,9 +587,9 @@ public final class NanbeigeSetupView {
         }
         try {
             long usable = parent != null ? parent.getUsableSpace() : 0L;
-            if (usable > 0L && usable < NanbeigeModel.EXPECTED_SIZE + 250L * 1000L * 1000L) {
-                setStatus("저장 공간이 부족합니다. 남은 공간 " + NanbeigeModel.humanBytes(usable)
-                        + " · 필요 약 2.8 GB (모델 2.57 GB + 여유 공간)", COLOR_ERROR);
+            if (usable > 0L && usable < Lfm3Model.EXPECTED_SIZE + 250L * 1000L * 1000L) {
+                setStatus("저장 공간이 부족합니다. 남은 공간 " + Lfm3Model.humanBytes(usable)
+                        + " · 필요 약 1.4 GB (모델 1.13 GB + 여유 공간)", COLOR_ERROR);
                 return;
             }
         } catch (Throwable ignored) {
@@ -625,9 +603,9 @@ public final class NanbeigeSetupView {
         progressText.setText("연결 중…");
         setStatus("다운로드 준비 중 · 저장 위치: " + dest.getAbsolutePath(), COLOR_SUB);
 
-        NanbeigeDownloader dl = new NanbeigeDownloader();
+        Lfm3Downloader dl = new Lfm3Downloader();
         downloader = dl;
-        dl.start(dest, token, new NanbeigeDownloader.Listener() {
+        dl.start(dest, new Lfm3Downloader.Listener() {
             @Override
             public void onProgress(final long downloaded, final long total, final long bytesPerSec,
                                    final boolean resumed) {
@@ -642,8 +620,8 @@ public final class NanbeigeSetupView {
                         String pct = String.format(Locale.US, "%.1f%%", permille / 10.0);
                         StringBuilder sb = new StringBuilder();
                         sb.append("다운로드 중 ").append(pct).append(" · ")
-                                .append(NanbeigeModel.humanBytes(downloaded)).append(" / ")
-                                .append(NanbeigeModel.humanBytes(total));
+                                .append(Lfm3Model.humanBytes(downloaded)).append(" / ")
+                                .append(Lfm3Model.humanBytes(total));
                         if (resumed) {
                             sb.append(" (이어받기)");
                         }
@@ -672,12 +650,8 @@ public final class NanbeigeSetupView {
                         }
                         busy = false;
                         progressBar.setProgress(1000);
-                        progressText.setText("완료 · " + NanbeigeModel.humanBytes(file.length()));
+                        progressText.setText("완료 · " + Lfm3Model.humanBytes(file.length()));
                         setStatus("모델 확인 완료! 로컬 모델 서버를 시작합니다…", COLOR_OK);
-                        try {
-                            tokenInput.setText("");
-                        } catch (Throwable ignored) {
-                        }
                         finishWithModel(file);
                     }
                 });
@@ -694,12 +668,6 @@ public final class NanbeigeSetupView {
                         busy = false;
                         setBusyUi(false);
                         setStatus(message, gated ? COLOR_WARN : COLOR_ERROR);
-                        if (gated) {
-                            try {
-                                tokenInput.requestFocus();
-                            } catch (Throwable ignored) {
-                            }
-                        }
                     }
                 });
             }
@@ -732,32 +700,32 @@ public final class NanbeigeSetupView {
         if (busy || finished || disposed || serverPhase) {
             return;
         }
-        File ready = NanbeigeModel.findReadyModel(ctx);
+        File ready = Lfm3Model.findReadyModel(ctx);
         if (ready != null) {
             setStatus("모델 파일을 찾았습니다: " + ready.getAbsolutePath(), COLOR_OK);
             finishWithModel(ready);
             return;
         }
-        if (!NanbeigeModel.hasStorageAccess(ctx)) {
+        if (!Lfm3Model.hasStorageAccess(ctx)) {
             refreshPermissionUi();
             setStatus("저장소 권한이 없어 Download 폴더를 읽지 못했어요. 위의 ‘저장소 권한 허용’을 먼저 눌러 주세요.", COLOR_WARN);
             return;
         }
         StringBuilder sb = new StringBuilder("아직 사용할 수 있는 모델 파일이 없습니다.");
-        for (File f : NanbeigeModel.candidates(ctx)) {
+        for (File f : Lfm3Model.candidates(ctx)) {
             try {
                 if (f.isFile()) {
                     sb.append("\n· ").append(f.getAbsolutePath()).append(" — ")
                             .append(f.length()).append(" bytes (필요: ")
-                            .append(NanbeigeModel.EXPECTED_SIZE_TEXT).append(")");
+                            .append(Lfm3Model.EXPECTED_SIZE_TEXT).append(")");
                 }
             } catch (Throwable ignored) {
             }
         }
-        File part = new File(NanbeigeModel.publicOperitModelFile().getAbsolutePath() + ".part");
+        File part = new File(Lfm3Model.publicOperitModelFile().getAbsolutePath() + ".part");
         try {
             if (part.isFile() && part.length() > 0) {
-                sb.append("\n받다 만 파일: ").append(NanbeigeModel.humanBytes(part.length()));
+                sb.append("\n받다 만 파일: ").append(Lfm3Model.humanBytes(part.length()));
             }
         } catch (Throwable ignored) {
         }
@@ -821,22 +789,22 @@ public final class NanbeigeSetupView {
                 }
             }
         }
-        if (size > 0 && size != NanbeigeModel.EXPECTED_SIZE) {
+        if (size > 0 && size != Lfm3Model.EXPECTED_SIZE) {
             setStatus("선택한 파일의 크기가 달라요.\n" + (name == null ? "" : name + " · ")
-                    + size + " bytes (필요: " + NanbeigeModel.EXPECTED_SIZE_TEXT + " bytes)", COLOR_ERROR);
+                    + size + " bytes (필요: " + Lfm3Model.EXPECTED_SIZE_TEXT + " bytes)", COLOR_ERROR);
             return;
         }
         startImport(uri, name);
     }
 
     private void startImport(final Uri uri, final String displayName) {
-        final File dir = NanbeigeModel.appModelDir(ctx);
+        final File dir = Lfm3Model.appModelDir(ctx);
         if (!dir.isDirectory() && !dir.mkdirs()) {
             setStatus("앱 저장소 폴더를 만들 수 없습니다: " + dir.getAbsolutePath(), COLOR_ERROR);
             return;
         }
-        final File tmp = new File(dir, NanbeigeModel.FILE_NAME + ".importing");
-        final File dest = NanbeigeModel.appModelFile(ctx);
+        final File tmp = new File(dir, Lfm3Model.FILE_NAME + ".importing");
+        final File dest = Lfm3Model.appModelFile(ctx);
         if (tmp.exists()) {
             tmp.delete();
         }
@@ -848,7 +816,7 @@ public final class NanbeigeSetupView {
         progressBar.setProgress(0);
         progressText.setVisibility(View.VISIBLE);
         progressText.setText("가져오는 중…");
-        setStatus("파일을 앱 저장소로 복사합니다 (약 2.57 GB, 공간이 충분해야 해요)…", COLOR_SUB);
+        setStatus("파일을 앱 저장소로 복사합니다 (약 1.13 GB, 공간이 충분해야 해요)…", COLOR_SUB);
 
         Thread t = new Thread(new Runnable() {
             @Override
@@ -875,7 +843,7 @@ public final class NanbeigeSetupView {
                         }
                         out.write(buf, 0, n);
                         copied += n;
-                        if (copied > NanbeigeModel.EXPECTED_SIZE) {
+                        if (copied > Lfm3Model.EXPECTED_SIZE) {
                             throw new java.io.IOException("파일이 예상 크기보다 큽니다");
                         }
                         long now = System.currentTimeMillis();
@@ -889,12 +857,12 @@ public final class NanbeigeSetupView {
                                         return;
                                     }
                                     int permille = (int) Math.min(1000L,
-                                            (copiedF * 1000L) / NanbeigeModel.EXPECTED_SIZE);
+                                            (copiedF * 1000L) / Lfm3Model.EXPECTED_SIZE);
                                     progressBar.setProgress(permille);
                                     progressText.setText("가져오는 중 "
                                             + String.format(Locale.US, "%.1f%%", permille / 10.0) + " · "
-                                            + NanbeigeModel.humanBytes(copiedF) + " / "
-                                            + NanbeigeModel.humanBytes(NanbeigeModel.EXPECTED_SIZE));
+                                            + Lfm3Model.humanBytes(copiedF) + " / "
+                                            + Lfm3Model.humanBytes(Lfm3Model.EXPECTED_SIZE));
                                 }
                             });
                         }
@@ -910,14 +878,14 @@ public final class NanbeigeSetupView {
                     in = null;
 
                     long got = tmp.length();
-                    if (got != NanbeigeModel.EXPECTED_SIZE) {
+                    if (got != Lfm3Model.EXPECTED_SIZE) {
                         tmp.delete();
                         final long gotF = got;
                         ui.post(new Runnable() {
                             @Override
                             public void run() {
                                 finishImportError("파일 크기가 맞지 않습니다 (" + gotF + " / "
-                                        + NanbeigeModel.EXPECTED_SIZE_TEXT + " bytes). 올바른 GGUF 파일을 선택하세요.");
+                                        + Lfm3Model.EXPECTED_SIZE_TEXT + " bytes). 올바른 GGUF 파일을 선택하세요.");
                             }
                         });
                         return;
@@ -951,7 +919,7 @@ public final class NanbeigeSetupView {
                             importing = false;
                             busy = false;
                             progressBar.setProgress(1000);
-                            progressText.setText("완료 · " + NanbeigeModel.humanBytes(dest.length()));
+                            progressText.setText("완료 · " + Lfm3Model.humanBytes(dest.length()));
                             setStatus("가져오기 완료! 로컬 모델 서버를 시작합니다…", COLOR_OK);
                             finishWithModel(dest);
                         }
@@ -982,7 +950,7 @@ public final class NanbeigeSetupView {
                     });
                 }
             }
-        }, "NanbeigeImport");
+        }, "Lfm3Import");
         t.setDaemon(true);
         t.start();
     }
@@ -1021,7 +989,6 @@ public final class NanbeigeSetupView {
         recheckBtn.setEnabled(enabled);
         pickBtn.setEnabled(enabled);
         openPageBtn.setEnabled(enabled);
-        tokenInput.setEnabled(enabled);
         downloadBtn.setAlpha(enabled ? 1f : 0.45f);
         recheckBtn.setAlpha(enabled ? 1f : 0.45f);
         pickBtn.setAlpha(enabled ? 1f : 0.45f);

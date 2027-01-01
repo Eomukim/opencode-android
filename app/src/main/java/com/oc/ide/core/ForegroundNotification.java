@@ -28,7 +28,7 @@ public final class ForegroundNotification {
                 ? new Notification.Builder(service, CHANNEL_ID)
                 : new Notification.Builder(service);
         Notification notification = builder
-                .setContentTitle("NBCode")
+                .setContentTitle("LFCode")
                 .setContentText("OpenCode 코어 실행 중")
                 .setSmallIcon(service.getResources().getIdentifier("ic_notification", "drawable", service.getPackageName()) != 0
                         ? service.getResources().getIdentifier("ic_notification", "drawable", service.getPackageName())

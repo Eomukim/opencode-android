@@ -24,8 +24,8 @@ import java.util.List;
 import com.oc.ide.bridge.AndroidBridge;
 import com.oc.ide.core.CoreRuntimeState;
 import com.oc.ide.core.CoreServiceLauncher;
-import com.oc.ide.nanbeige.NanbeigeServer;
-import com.oc.ide.nanbeige.NanbeigeSetupView;
+import com.oc.ide.lfm3.Lfm3Server;
+import com.oc.ide.lfm3.Lfm3SetupView;
 import com.oc.ide.oauth.OAuthManager;
 import com.oc.ide.runtime.RuntimeManager;
 import com.oc.ide.shell.ShizukuBridge;
@@ -72,38 +72,38 @@ public class MainActivity extends Activity
     private WebViewHost webViewHost;
     private SplashController splash;
     private FrameLayout rootLayout;
-    private NanbeigeSetupView nanbeigeSetup;
+    private Lfm3SetupView lfm3Setup;
     private boolean coreStarted = false;
     private boolean gateServerPhase = false;
 
-    /** Polls NanbeigeServer while the startup gate waits for llama-server /health. */
+    /** Polls Lfm3Server while the startup gate waits for llama-server /health. */
     private final Runnable gatePoll = new Runnable() {
         @Override
         public void run() {
-            if (nanbeigeSetup == null || !gateServerPhase) {
+            if (lfm3Setup == null || !gateServerPhase) {
                 return;
             }
-            if (NanbeigeServer.ready) {
+            if (Lfm3Server.ready) {
                 gateServerPhase = false;
-                NanbeigeSetupView gate = nanbeigeSetup;
-                nanbeigeSetup = null;
+                Lfm3SetupView gate = lfm3Setup;
+                lfm3Setup = null;
                 gate.dismiss();
                 beginCoreStartup();
                 return;
             }
-            String st = NanbeigeServer.status;
-            if (NanbeigeServer.STATUS_ERROR.equals(st)
-                    || NanbeigeServer.STATUS_EXITED.equals(st)
-                    || NanbeigeServer.STATUS_NO_MODEL.equals(st)
-                    || NanbeigeServer.STATUS_STOPPED.equals(st)) {
-                String err = NanbeigeServer.lastError != null
-                        ? NanbeigeServer.lastError
+            String st = Lfm3Server.status;
+            if (Lfm3Server.STATUS_ERROR.equals(st)
+                    || Lfm3Server.STATUS_EXITED.equals(st)
+                    || Lfm3Server.STATUS_NO_MODEL.equals(st)
+                    || Lfm3Server.STATUS_STOPPED.equals(st)) {
+                String err = Lfm3Server.lastError != null
+                        ? Lfm3Server.lastError
                         : ("llama-server 상태: " + st);
-                String tail = NanbeigeServer.tailLog(30);
-                nanbeigeSetup.showServerError(err, tail);
+                String tail = Lfm3Server.tailLog(30);
+                lfm3Setup.showServerError(err, tail);
                 return;
             }
-            nanbeigeSetup.updateLoading(st, NanbeigeServer.lastLogLine);
+            lfm3Setup.updateLoading(st, Lfm3Server.lastLogLine);
             handler.postDelayed(this, 400);
         }
     };
@@ -219,13 +219,13 @@ public class MainActivity extends Activity
         splashDeadline = System.currentTimeMillis() + SPLASH_TIMEOUT_MS;
         handleUpdateNotificationIntent(getIntent());
 
-        // NBCode strict gate: the app only enters OpenCode when the exact-size Nanbeige
-        // GGUF exists AND llama-server answers /health with HTTP 200 OK. There is no bypass.
-        showNanbeigeGate();
+        // LFCode strict gate: the app only enters OpenCode when the exact-size LFM3
+        // Uncensored GGUF exists AND llama-server answers /health with HTTP 200 OK. There is no bypass.
+        showLfm3Gate();
     }
 
-    private void showNanbeigeGate() {
-        nanbeigeSetup = new NanbeigeSetupView(this, new NanbeigeSetupView.Listener() {
+    private void showLfm3Gate() {
+        lfm3Setup = new Lfm3SetupView(this, new Lfm3SetupView.Listener() {
             @Override
             public void onModelReady(java.io.File model) {
                 startGateServerPhase();
@@ -236,23 +236,23 @@ public class MainActivity extends Activity
                 retryGateServer();
             }
         });
-        rootLayout.addView(nanbeigeSetup.view(), ViewParams.full());
-        rootLayout.bringChildToFront(nanbeigeSetup.view());
-        nanbeigeSetup.begin();
+        rootLayout.addView(lfm3Setup.view(), ViewParams.full());
+        rootLayout.bringChildToFront(lfm3Setup.view());
+        lfm3Setup.begin();
     }
 
     /** Model file is present: start llama-server (service) and wait for /health 200 OK. */
     private void startGateServerPhase() {
-        if (nanbeigeSetup == null) {
+        if (lfm3Setup == null) {
             return;
         }
         gateServerPhase = true;
-        nanbeigeSetup.showLoading();
+        lfm3Setup.showLoading();
         try {
             CoreServiceLauncher.start(this);
         } catch (Exception e) {
             gateServerPhase = false;
-            nanbeigeSetup.showServerError("코어 서비스를 시작할 수 없습니다: "
+            lfm3Setup.showServerError("코어 서비스를 시작할 수 없습니다: "
                     + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), "");
             return;
         }
@@ -261,18 +261,18 @@ public class MainActivity extends Activity
     }
 
     private void retryGateServer() {
-        if (nanbeigeSetup == null) {
+        if (lfm3Setup == null) {
             return;
         }
         gateServerPhase = true;
-        NanbeigeServer.resetState();
-        NanbeigeServer.status = NanbeigeServer.STATUS_STARTING;
-        nanbeigeSetup.showLoading();
+        Lfm3Server.resetState();
+        Lfm3Server.status = Lfm3Server.STATUS_STARTING;
+        lfm3Setup.showLoading();
         try {
             CoreServiceLauncher.restartLlama(this);
         } catch (Exception e) {
             gateServerPhase = false;
-            nanbeigeSetup.showServerError("llama-server를 다시 시작할 수 없습니다: "
+            lfm3Setup.showServerError("llama-server를 다시 시작할 수 없습니다: "
                     + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), "");
             return;
         }
@@ -452,9 +452,9 @@ public class MainActivity extends Activity
         }
         gateServerPhase = false;
         handler.removeCallbacks(gatePoll);
-        if (nanbeigeSetup != null) {
-            nanbeigeSetup.dispose();
-            nanbeigeSetup = null;
+        if (lfm3Setup != null) {
+            lfm3Setup.dispose();
+            lfm3Setup = null;
         }
         AppLifecycle.destroy(handler);
         if (webViewHost != null) {
@@ -515,8 +515,8 @@ public class MainActivity extends Activity
         if (coreStarted) {
             handler.post(pollServer);
         }
-        if (nanbeigeSetup != null) {
-            nanbeigeSetup.onHostResume();
+        if (lfm3Setup != null) {
+            lfm3Setup.onHostResume();
             if (gateServerPhase) {
                 handler.removeCallbacks(gatePoll);
                 handler.postDelayed(gatePoll, 200);
@@ -600,7 +600,7 @@ public class MainActivity extends Activity
 
     @Override
     public void onBackPressed() {
-        if (nanbeigeSetup != null && nanbeigeSetup.handleBack()) {
+        if (lfm3Setup != null && lfm3Setup.handleBack()) {
             return;
         }
         if (!BackNavigator.handle(webViewHost != null ? webViewHost.getWebView() : null)) {
@@ -747,9 +747,9 @@ public class MainActivity extends Activity
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == NanbeigeSetupView.REQUEST_PICK_GGUF) {
-            if (nanbeigeSetup != null) {
-                nanbeigeSetup.onFilePicked(resultCode, data);
+        if (requestCode == Lfm3SetupView.REQUEST_PICK_GGUF) {
+            if (lfm3Setup != null) {
+                lfm3Setup.onFilePicked(resultCode, data);
             }
             return;
         }
@@ -970,9 +970,9 @@ public class MainActivity extends Activity
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == NanbeigeSetupView.REQUEST_STORAGE_PERM) {
-            if (nanbeigeSetup != null) {
-                nanbeigeSetup.onStoragePermissionResult();
+        if (requestCode == Lfm3SetupView.REQUEST_STORAGE_PERM) {
+            if (lfm3Setup != null) {
+                lfm3Setup.onStoragePermissionResult();
             }
             return;
         }

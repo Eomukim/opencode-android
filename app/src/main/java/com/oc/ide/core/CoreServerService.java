@@ -5,13 +5,13 @@ import android.content.Intent;
 import android.os.IBinder;
 import android.util.Log;
 
-import com.oc.ide.nanbeige.NanbeigeServer;
+import com.oc.ide.lfm3.Lfm3Server;
 import com.oc.ide.runtime.RuntimeManager;
 import com.oc.ide.shell.ShizukuBridge;
 
 /**
  * Foreground host for the native Bionic OpenCode server. It starts the local
- * Nanbeige llama-server (127.0.0.1:8080) FIRST and launches the OpenCode core
+ * LFM3 llama-server (127.0.0.1:8080) FIRST and launches the OpenCode core
  * supervisor only after GET /health returns HTTP 200 OK, so OpenCode never boots
  * into a state where the only allowed model is unavailable.
  * Holds a wake lock, streams stdout/stderr to files/logs/core.log, and publishes
@@ -27,7 +27,7 @@ public final class CoreServerService extends Service {
     private WakeLockHolder wakeLock;
     private OpenUrlWatcher openUrlWatcher;
     private CoreProcessSupervisor supervisor;
-    private NanbeigeServer nanbeigeServer;
+    private Lfm3Server lfm3Server;
     private boolean supervisorStarted = false;
 
     @Override
@@ -53,21 +53,21 @@ public final class CoreServerService extends Service {
         openUrlWatcher.start();
 
         // Supervises the bundled llama.cpp v1.2.0 llama-server (127.0.0.1:8080) for the
-        // fixed Nanbeige4.3-3B-Uncensored GGUF. Only after /health is OK does the
+        // fixed LFM3-1.7B-Uncensored-AD-Q4_K_M.gguf. Only after /health is OK does the
         // OpenCode core supervisor start.
-        launchNanbeigeThenCore();
+        launchLfm3ThenCore();
 
         new ShizukuBridge(this).applyBackgroundSurvivabilityTweaksAsync();
     }
 
-    private synchronized void launchNanbeigeThenCore() {
-        NanbeigeServer s = new NanbeigeServer(this, runtime, new NanbeigeServer.Listener() {
+    private synchronized void launchLfm3ThenCore() {
+        Lfm3Server s = new Lfm3Server(this, runtime, new Lfm3Server.Listener() {
             @Override
             public void onReady() {
                 startSupervisorOnce();
             }
         });
-        nanbeigeServer = s;
+        lfm3Server = s;
         s.start();
     }
 
@@ -84,8 +84,8 @@ public final class CoreServerService extends Service {
 
     @Override
     public void onDestroy() {
-        if (nanbeigeServer != null) {
-            nanbeigeServer.stop();
+        if (lfm3Server != null) {
+            lfm3Server.stop();
         }
         if (supervisor != null) {
             supervisor.stop();
@@ -107,18 +107,18 @@ public final class CoreServerService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         ForegroundNotification.start(this);
         if (intent != null && ACTION_RESTART_LLAMA.equals(intent.getAction())) {
-            restartNanbeigeServer();
+            restartLfm3Server();
         }
         return START_STICKY;
     }
 
-    private synchronized void restartNanbeigeServer() {
+    private synchronized void restartLfm3Server() {
         Log.i(TAG, "restarting llama-server on request");
-        if (nanbeigeServer != null) {
-            nanbeigeServer.stop();
+        if (lfm3Server != null) {
+            lfm3Server.stop();
         }
-        NanbeigeServer.resetState();
-        launchNanbeigeThenCore();
+        Lfm3Server.resetState();
+        launchLfm3ThenCore();
     }
 
     @Override
