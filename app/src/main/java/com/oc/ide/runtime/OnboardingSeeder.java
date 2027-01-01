@@ -171,6 +171,9 @@ public final class OnboardingSeeder {
             if (ensureLocalNanbeigeProvider(root)) {
                 dirty = true;
             }
+            if (ensureLocalSpeedTuning(root)) {
+                dirty = true;
+            }
             if (dirty || !cfgFile.isFile()) {
                 AtomicFileWriter.writeText(cfgFile, root.toString(2) + "\n");
             }
@@ -280,6 +283,60 @@ public final class OnboardingSeeder {
             return dirty;
         } catch (Exception e) {
             Log.w(TAG, "ensureLocalNanbeigeProvider notice: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * r4 extreme-speed config hardening for the single (-np 1) local llama-server slot.
+     *
+     * OpenCode v2.7.0 runs hidden background agents on the same local model. Verified in the
+     * bundled v2.7.0 binary (chunk-dy4vrger config/agent plugin + SessionTitle.selectTitle):
+     *   - `agents.title.disabled = true` removes the built-in `title` agent from the agent
+     *     registry ("if let q in R { D.remove(L) }"), and SessionTitle.selectTitle() then returns
+     *     undefined so SessionTitle.generate() exits before issuing any request. Without this, the
+     *     session-title completion is queued on the single llama-server slot right when the user's
+     *     first message is sent, delaying the real answer.
+     *   - `warming` stays explicitly false (default) so no transient warm-up requests are sent.
+     *
+     * Schema-valid per https://opencode.ai/config.json (agents.*.disabled: boolean, warming: boolean).
+     */
+    private static boolean ensureLocalSpeedTuning(JSONObject root) {
+        try {
+            boolean dirty = false;
+            JSONObject agents = root.optJSONObject("agents");
+            if (agents == null) {
+                agents = new JSONObject();
+                root.put("agents", agents);
+                dirty = true;
+            }
+            JSONObject title = agents.optJSONObject("title");
+            if (title == null) {
+                title = new JSONObject();
+                agents.put("title", title);
+                dirty = true;
+            }
+            if (!title.optBoolean("disabled", false)) {
+                title.put("disabled", true);
+                dirty = true;
+            }
+            Object warming = root.opt("warming");
+            if (!(warming instanceof Boolean) || ((Boolean) warming)) {
+                root.put("warming", false);
+                dirty = true;
+            }
+            // A legacy `agent.title.disable` entry would be merged into the same title agent.
+            JSONObject legacyAgent = root.optJSONObject("agent");
+            if (legacyAgent != null && legacyAgent.has("title")) {
+                legacyAgent.remove("title");
+                if (legacyAgent.length() == 0) {
+                    root.remove("agent");
+                }
+                dirty = true;
+            }
+            return dirty;
+        } catch (Exception e) {
+            Log.w(TAG, "ensureLocalSpeedTuning notice: " + e.getMessage());
             return false;
         }
     }

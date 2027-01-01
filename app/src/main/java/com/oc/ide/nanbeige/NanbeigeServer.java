@@ -44,6 +44,18 @@ public final class NanbeigeServer {
     private static final long HEALTH_POLL_MS = 600L;
     private static final int RING_LINES = 200;
 
+    // ---- r4 extreme-speed tuning (every flag verified against llama.cpp v1.2.0 common/arg.cpp) ----
+    /** Logical batch size for prompt processing (-b, default 2048). Must be a multiple of ubatch. */
+    private static final int TUNED_BATCH = 2048;
+    /** Physical micro-batch for prompt processing (-ub, default 512): fewer ubatch steps per prefill turn. */
+    private static final int TUNED_UBATCH = 1024;
+    /** Minimum matching chunk (tokens) reused from cached prompt via KV shift (--cache-reuse, default 0=off). */
+    private static final int TUNED_CACHE_REUSE = 256;
+    /** Hard cap on <think> tokens per reasoning block (--reasoning-budget, -1 = unlimited). */
+    private static final int TUNED_REASONING_BUDGET = 768;
+    /** r3-proven thread count used only by the last-resort baseline fallback. */
+    private static final int BASELINE_THREADS = 4;
+
     public static final String STATUS_IDLE = "idle";
     public static final String STATUS_STARTING = "starting";
     public static final String STATUS_LOADING = "loading";
@@ -187,12 +199,17 @@ public final class NanbeigeServer {
             CoreLogWriter.writeLine(log, "model: " + model.getAbsolutePath()
                     + " (" + model.length() + " bytes)");
 
+            CpuPlan cpuPlan = detectCpuPlan();
+            CoreLogWriter.writeLine(log, "cpu-plan: " + cpuPlan.describe());
+
             int attempt = 0;
-            while (!stopping && attempt < 2) {
+            boolean useBundledTemplate = false;
+            boolean useBaselineFlags = false;
+            while (!stopping && attempt < 3) {
                 attempt++;
-                boolean useBundledTemplate = attempt == 2;
-                List<String> cmd = buildCommand(bin, model, useBundledTemplate);
-                CoreLogWriter.writeLine(log, "launch: " + join(cmd));
+                List<String> cmd = buildCommand(bin, model, useBundledTemplate, useBaselineFlags, cpuPlan);
+                CoreLogWriter.writeLine(log, "launch:" + (useBaselineFlags ? " [baseline]" : " [tuned]")
+                        + " " + join(cmd));
                 synchronized (ringLock) {
                     ring.clear();
                 }
@@ -267,10 +284,20 @@ public final class NanbeigeServer {
                 String low = tail.toLowerCase(Locale.ROOT);
                 boolean templateIssue = low.contains("chat template") || low.contains("jinja")
                         || low.contains("template");
+                boolean argIssue = looksLikeArgumentFailure(low);
                 File bundledTemplate = bundledTemplateFile();
                 if (!useBundledTemplate && templateIssue && bundledTemplate != null && bundledTemplate.isFile()) {
                     CoreLogWriter.writeLine(log, "chat template issue detected; retrying with bundled template: "
                             + bundledTemplate.getAbsolutePath());
+                    useBundledTemplate = true;
+                    status = STATUS_STARTING;
+                    continue;
+                }
+                if (!useBaselineFlags && argIssue) {
+                    // Safety net: a rejected r4 tuning flag must never brick the app. Retry once with the
+                    // exact r3-proven flag set (still strict model + /health gate, same template choice).
+                    CoreLogWriter.writeLine(log, "llama-server rejected a r4 tuning flag; retrying with r3 baseline flags");
+                    useBaselineFlags = true;
                     status = STATUS_STARTING;
                     continue;
                 }
@@ -296,7 +323,8 @@ public final class NanbeigeServer {
         }
     }
 
-    private List<String> buildCommand(File bin, File model, boolean useBundledTemplate) {
+    private List<String> buildCommand(File bin, File model, boolean useBundledTemplate,
+                                       boolean useBaselineFlags, CpuPlan cpuPlan) {
         List<String> cmd = new ArrayList<>();
         cmd.add(bin.getAbsolutePath());
         cmd.add("-m");
@@ -308,14 +336,43 @@ public final class NanbeigeServer {
         cmd.add("-c");
         cmd.add(String.valueOf(NanbeigeModel.LOCAL_CONTEXT));
         cmd.add("--jinja");
-        cmd.add("-t");
-        cmd.add("4");
+        if (useBaselineFlags) {
+            // Exact r3-proven command (last-resort fallback only).
+            cmd.add("-t");
+            cmd.add(String.valueOf(BASELINE_THREADS));
+        } else {
+            // Dynamic big.LITTLE plan: decode on the fast (big/prime) cores only, prefill on all cores.
+            cmd.add("-t");
+            cmd.add(String.valueOf(cpuPlan.decodeThreads));
+            cmd.add("-tb");
+            cmd.add(String.valueOf(cpuPlan.batchThreads));
+            // Prompt prefill batching: 2048 logical / 1024 physical (default 2048 / 512).
+            cmd.add("-b");
+            cmd.add(String.valueOf(TUNED_BATCH));
+            cmd.add("-ub");
+            cmd.add(String.valueOf(TUNED_UBATCH));
+        }
         cmd.add("-ctk");
         cmd.add("q8_0");
         cmd.add("-ctv");
         cmd.add("q8_0");
         cmd.add("-fa");
         cmd.add("on");
+        if (!useBaselineFlags) {
+            // Reuse matching middle chunks of the cached prompt (OpenCode's long system prompt + tool
+            // schemas) via KV shifting instead of re-prefilling them from scratch.
+            cmd.add("--cache-reuse");
+            cmd.add(String.valueOf(TUNED_CACHE_REUSE));
+            // Keep prompt caching explicitly on (llama-server default).
+            cmd.add("--cache-prompt");
+            // Return <think>…</think> as OpenAI delta.reasoning_content (streamed while thinking).
+            cmd.add("--reasoning-format");
+            cmd.add("deepseek");
+            // Thinking stays ON (user wants to see it), but bounded so a 3B model cannot burn minutes
+            // inside one <think> block: once the budget is hit llama-server forces </think>.
+            cmd.add("--reasoning-budget");
+            cmd.add(String.valueOf(TUNED_REASONING_BUDGET));
+        }
         cmd.add("--no-webui");
         cmd.add("-np");
         cmd.add("1");
@@ -329,6 +386,157 @@ public final class NanbeigeServer {
             }
         }
         return cmd;
+    }
+
+    /** True when the llama-server log tail looks like an argument/flag parsing rejection. */
+    private static boolean looksLikeArgumentFailure(String lowTail) {
+        return lowTail.contains("invalid argument") || lowTail.contains("unknown argument")
+                || lowTail.contains("unrecognized") || lowTail.contains("unexpected argument")
+                || lowTail.contains("invalid value") || lowTail.contains("error: invalid")
+                || lowTail.contains("failed to parse") || lowTail.contains("usage:");
+    }
+
+    /**
+     * Resolved CPU thread plan for big.LITTLE phones. Reads per-core maximum frequencies from
+     * /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq (kHz) with a safe fallback to
+     * Runtime.availableProcessors() when sysfs is unreadable.
+     *
+     * Decode (-t) is memory-bandwidth bound, so it uses only the fast (big + prime) cores whose
+     * max frequency is >= 80% of the fastest core (stricter than 75%, which would misclassify
+     * 2.2 GHz LITTLE cores of e.g. Exynos 2100 / Snapdragon 7-series as fast); prefill (-tb) is
+     * compute bound and uses every online core.
+     */
+    static final class CpuPlan {
+        final int totalCores;
+        final int fastCores;
+        final int decodeThreads;
+        final int batchThreads;
+        final String source;
+        final String freqs;
+
+        CpuPlan(int totalCores, int fastCores, int decodeThreads, int batchThreads, String source, String freqs) {
+            this.totalCores = totalCores;
+            this.fastCores = fastCores;
+            this.decodeThreads = decodeThreads;
+            this.batchThreads = batchThreads;
+            this.source = source;
+            this.freqs = freqs;
+        }
+
+        String describe() {
+            return "cores=" + totalCores + " fast=" + fastCores + " decodeThreads(-t)=" + decodeThreads
+                    + " batchThreads(-tb)=" + batchThreads + " source=" + source
+                    + (freqs.isEmpty() ? "" : " freqsKhz=" + freqs);
+        }
+    }
+
+    private static final int MAX_CPU_SLOTS = 32;
+
+    static CpuPlan detectCpuPlan() {
+        try {
+            long[] freqs = new long[MAX_CPU_SLOTS];
+            boolean[] present = new boolean[MAX_CPU_SLOTS];
+            int found = 0;
+            long maxFreq = 0L;
+            for (int cpu = 0; cpu < MAX_CPU_SLOTS; cpu++) {
+                if (!isCpuOnline(cpu)) {
+                    continue;
+                }
+                long f = readCpuMaxFreqKhz(cpu);
+                if (f <= 0L) {
+                    continue;
+                }
+                freqs[cpu] = f;
+                present[cpu] = true;
+                found++;
+                if (f > maxFreq) {
+                    maxFreq = f;
+                }
+            }
+            if (found > 0 && maxFreq > 0L) {
+                int fast = 0;
+                StringBuilder sb = new StringBuilder();
+                for (int cpu = 0; cpu < MAX_CPU_SLOTS; cpu++) {
+                    if (!present[cpu]) {
+                        continue;
+                    }
+                    if (freqs[cpu] * 5L >= maxFreq * 4L) { // >= 80% of the fastest core
+                        fast++;
+                    }
+                    if (sb.length() > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(cpu).append('=').append(freqs[cpu]);
+                }
+                int total = found;
+                int decode = Math.max(1, Math.min(fast, total));
+                if (total >= 2 && decode < 2) {
+                    decode = Math.min(2, total);
+                }
+                int batch = Math.max(1, Math.min(total, 16));
+                return new CpuPlan(total, fast, decode, batch, "cpufreq", sb.toString());
+            }
+        } catch (Throwable ignored) {
+        }
+        int total = Math.max(1, Runtime.getRuntime().availableProcessors());
+        int decode = total <= 4 ? total : Math.max(2, Math.min(4, total / 2));
+        int batch = Math.max(1, Math.min(total, 16));
+        return new CpuPlan(total, decode, decode, batch, "availableProcessors", "");
+    }
+
+    private static boolean isCpuOnline(int cpu) {
+        if (cpu == 0) {
+            return true; // cpu0 has no online node on Linux/Android and is always online
+        }
+        String s = readSmallText("/sys/devices/system/cpu/cpu" + cpu + "/online");
+        if (s == null) {
+            // Node absent: treat as online (some kernels omit it); the cpufreq read decides presence.
+            return true;
+        }
+        return s.trim().startsWith("1");
+    }
+
+    private static long readCpuMaxFreqKhz(int cpu) {
+        String base = "/sys/devices/system/cpu/cpu" + cpu + "/cpufreq/";
+        long f = parseLongQuiet(readSmallText(base + "cpuinfo_max_freq"));
+        if (f <= 0L) {
+            f = parseLongQuiet(readSmallText(base + "scaling_max_freq"));
+        }
+        return f;
+    }
+
+    private static long parseLongQuiet(String s) {
+        if (s == null) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(s.trim());
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    /** Reads a tiny sysfs text file (max 16 KiB); returns null on any failure. */
+    private static String readSmallText(String path) {
+        InputStream in = null;
+        try {
+            in = new FileInputStream(path);
+            byte[] buf = new byte[256];
+            int n = in.read(buf);
+            if (n <= 0) {
+                return null;
+            }
+            return new String(buf, 0, n, Charset.forName("US-ASCII"));
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     /** Official Nanbeige chat template bundled in assets/runtime/seed (fallback only). */

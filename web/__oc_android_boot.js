@@ -1540,11 +1540,177 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // r4: Korean thinking status + live elapsed timer pill.
+  //
+  // OpenCode v2.7.0 renders a reasoning part as [data-component="reasoning-part"]
+  // whose trigger shows the active shimmer label (ko: "생각 중") while the model is
+  // still inside its thinking block, and only prints elapsed seconds AFTER the block
+  // ends. This pill adds a live ticker ("생각하는 중 · N초") while thinking and a
+  // short summary ("생각 완료 · N초") when it ends. It is a fixed, pointer-events:none
+  // overlay appended to <body> - it never mutates SolidJS nodes or their text.
+  // ---------------------------------------------------------------------------
+  var THINKING_PILL_ID = "oc-android-thinking-pill";
+  var thinkingTimer = null;
+
+  function installThinkingTimerStyles() {
+    try {
+      if (document.getElementById("oc-android-thinking-styles")) return;
+      var st = document.createElement("style");
+      st.id = "oc-android-thinking-styles";
+      st.textContent = [
+        "#" + THINKING_PILL_ID + " {",
+        "  position: fixed;",
+        "  left: 50%;",
+        "  bottom: calc(env(safe-area-inset-bottom, 0px) + 92px);",
+        "  transform: translateX(-50%) translateY(4px);",
+        "  z-index: 2147483000;",
+        "  pointer-events: none;",
+        "  -webkit-user-select: none;",
+        "  user-select: none;",
+        "  display: inline-flex;",
+        "  align-items: center;",
+        "  gap: 7px;",
+        "  padding: 5px 11px;",
+        "  border-radius: 999px;",
+        "  font-family: -apple-system, 'Noto Sans KR', 'Noto Sans CJK KR', 'Roboto', sans-serif;",
+        "  font-size: 12px;",
+        "  font-weight: 600;",
+        "  line-height: 1.25;",
+        "  letter-spacing: -0.1px;",
+        "  white-space: nowrap;",
+        "  color: #f4f6f8;",
+        "  background: rgba(22, 24, 29, 0.86);",
+        "  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.08);",
+        "  opacity: 0;",
+        "  transition: opacity 0.18s ease, transform 0.18s ease;",
+        "}",
+        "#" + THINKING_PILL_ID + "[data-show='1'] {",
+        "  opacity: 1;",
+        "  transform: translateX(-50%) translateY(0);",
+        "}",
+        "#" + THINKING_PILL_ID + " .oc-tp-dot {",
+        "  width: 7px;",
+        "  height: 7px;",
+        "  border-radius: 50%;",
+        "  background: #5ad1c8;",
+        "  flex: none;",
+        "}",
+        "#" + THINKING_PILL_ID + "[data-mode='thinking'] .oc-tp-dot {",
+        "  animation: oc-tp-pulse 1.1s ease-out infinite;",
+        "}",
+        "#" + THINKING_PILL_ID + "[data-mode='done'] .oc-tp-dot {",
+        "  background: #8fa3b8;",
+        "}",
+        "@keyframes oc-tp-pulse {",
+        "  0% { box-shadow: 0 0 0 0 rgba(90, 209, 200, 0.55); }",
+        "  70% { box-shadow: 0 0 0 6px rgba(90, 209, 200, 0); }",
+        "  100% { box-shadow: 0 0 0 0 rgba(90, 209, 200, 0); }",
+        "}"
+      ].join("\n");
+      (document.head || document.documentElement).appendChild(st);
+    } catch (e) {}
+  }
+
+  function getThinkingPill() {
+    try {
+      var el = document.getElementById(THINKING_PILL_ID);
+      if (el) return el;
+      if (!document.body) return null;
+      installThinkingTimerStyles();
+      el = document.createElement("div");
+      el.id = THINKING_PILL_ID;
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "off");
+      el.setAttribute("data-mode", "thinking");
+      el.setAttribute("data-show", "0");
+      var dot = document.createElement("span");
+      dot.className = "oc-tp-dot";
+      var txt = document.createElement("span");
+      txt.className = "oc-tp-text";
+      el.appendChild(dot);
+      el.appendChild(txt);
+      document.body.appendChild(el);
+      return el;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function setThinkingPill(mode, text, show) {
+    var el = getThinkingPill();
+    if (!el) return;
+    var txt = el.querySelector(".oc-tp-text");
+    if (txt && txt.textContent !== text) txt.textContent = text;
+    if (el.getAttribute("data-mode") !== mode) el.setAttribute("data-mode", mode);
+    var showAttr = show ? "1" : "0";
+    if (el.getAttribute("data-show") !== showAttr) el.setAttribute("data-show", showAttr);
+  }
+
+  function isThinkingActiveInDom() {
+    try {
+      // Primary: an active (streaming) reasoning block's trigger label.
+      var inPart = document.querySelectorAll('[data-component="reasoning-part"] [data-component="text-shimmer"][data-active="true"]');
+      if (inPart && inPart.length > 0) return true;
+      // Fallback (grouped "turn is thinking" block, other UI locales): an active shimmer
+      // whose own label is a thinking status ("생각 중", "Thinking", "思考中", ...).
+      // "생각 정리 중" (gathering thoughts) deliberately does NOT match.
+      var act = document.querySelectorAll('[data-component="text-shimmer"][data-active="true"]');
+      for (var i = 0; i < act.length; i++) {
+        var t = (act[i].textContent || "").replace(/\s+/g, "").toLowerCase();
+        if (!t) continue;
+        if (t.indexOf("생각중") === 0 || t.indexOf("thinking") === 0 || t.indexOf("思考中") === 0
+          || t.indexOf("考え中") === 0 || t.indexOf("考えています") === 0) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function evalThinkingTimer() {
+    var st = thinkingTimer;
+    if (!st) return;
+    var active = isThinkingActiveInDom();
+    var now = Date.now();
+    if (active) {
+      if (st.hideTimer) { clearTimeout(st.hideTimer); st.hideTimer = 0; }
+      if (st.fadeTimer) { clearTimeout(st.fadeTimer); st.fadeTimer = 0; }
+      if (!st.running) { st.running = true; st.startedAt = now; }
+      var secs = Math.max(0, Math.floor((now - st.startedAt) / 1000));
+      setThinkingPill("thinking", "생각하는 중 · " + secs + "초", true);
+    } else if (st.running && !st.hideTimer) {
+      // Grace delay (~0.9 s) so a virtualized/unmounted block or a repaint does not end the timer prematurely.
+      st.hideTimer = setTimeout(function () {
+        st.hideTimer = 0;
+        if (isThinkingActiveInDom()) return;
+        var secs = Math.max(0, Math.round((Date.now() - st.startedAt) / 1000));
+        st.running = false;
+        st.startedAt = 0;
+        setThinkingPill("done", "생각 완료 · " + secs + "초", true);
+        if (st.fadeTimer) clearTimeout(st.fadeTimer);
+        st.fadeTimer = setTimeout(function () {
+          st.fadeTimer = 0;
+          if (!st.running) setThinkingPill("done", "", false);
+        }, 3600);
+      }, 900);
+    }
+  }
+
+  function initThinkingTimer() {
+    try {
+      installThinkingTimerStyles();
+      if (!thinkingTimer) {
+        thinkingTimer = { running: false, startedAt: 0, hideTimer: 0, fadeTimer: 0 };
+        setInterval(evalThinkingTimer, 250);
+      }
+    } catch (e) {}
+  }
+  initThinkingTimer();
+
   function isInsideInjectedAndroidNode(node) {
     if (!node) return false;
     var el = node.nodeType === 1 ? node : node.parentElement;
     if (!el || typeof el.closest !== "function") return false;
-    return !!el.closest('[data-oc-about-update], [data-oc-native-plugins], [data-oc-android-dir-btn]');
+    return !!el.closest('[data-oc-about-update], [data-oc-native-plugins], [data-oc-android-dir-btn], #' + THINKING_PILL_ID + ', #oc-android-thinking-styles');
   }
 
   function hasActionableSurfaceInMutations(mutations) {
@@ -1584,6 +1750,7 @@
   function initOnDomReady() {
     cleanupLegacyFloatingNodes();
     installBidiRtlStyles();
+    initThinkingTimer();
     if (!checkRootReady()) {
       var readyObs = new MutationObserver(function () {
         if (checkRootReady()) {
