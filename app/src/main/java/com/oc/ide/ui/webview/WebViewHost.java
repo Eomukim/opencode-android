@@ -137,7 +137,10 @@ public final class WebViewHost {
             @Override
             public void run() {
                 WebSettingsFactory.applyDesktopMode(webView, enabled);
-                webView.reload();
+                // Reload through AppLoader so the fresh document keeps its in-band auth_token
+                // (auth_token is stripped from the URL after the first parse, so a plain
+                // webView.reload() would lose it and depend on cookie timing).
+                AppLoader.load(context, webView, theme, bridge);
             }
         });
     }

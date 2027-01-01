@@ -2,6 +2,7 @@ package com.oc.ide.ui.webview;
 
 import android.content.Context;
 import android.os.Build;
+import android.util.Base64;
 import android.util.Log;
 import android.webkit.CookieManager;
 import android.webkit.WebView;
@@ -13,11 +14,15 @@ import com.oc.ide.theme.ThemeColors;
 import com.oc.ide.theme.ThemeManager;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 
 /**
- * Injects the pre-minted OpenCode session cookie into WebView's CookieManager
- * and loads the real loopback origin (http://127.0.0.1:<port>/) so SolidJS,
- * SSE (/event), and WebSocket (/pty) run with zero password prompt.
+ * Injects the verified OpenCode session credential into the WebView: it sets the
+ * HttpOnly session cookie in CookieManager AND passes the same credential in-band via
+ * the official {@code ?auth_token=} query parameter (base64url("opencode:<secret>")).
+ * The OpenCode web app parses auth_token once, strips it from the URL, and sends
+ * {@code Authorization: Basic opencode:<secret>} on every API/SSE request, so the UI
+ * never depends on CookieManager timing or cookie persistence.
  */
 public final class AppLoader {
 
@@ -34,6 +39,11 @@ public final class AppLoader {
         }
 
         String sessionToken = CoreRuntimeState.sessionToken;
+        if (sessionToken == null || sessionToken.isEmpty()) {
+            // Defensive fallback: the server password itself is always a valid Basic-auth
+            // credential (same one CoreReadyProbe uses), so never load the WebView without auth.
+            sessionToken = CoreRuntimeState.csrfToken;
+        }
         try {
             CookieManager cm = CookieManager.getInstance();
             cm.setAcceptCookie(true);
@@ -43,10 +53,27 @@ public final class AppLoader {
             if (sessionToken != null && !sessionToken.isEmpty()) {
                 String cookie = "opencode_session_" + port + "=" + sessionToken
                         + "; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax";
-                cm.setCookie("http://127.0.0.1:" + port, cookie);
-                cm.setCookie("http://localhost:" + port, cookie);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    cm.flush();
+                String origin = "http://127.0.0.1:" + port;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    cm.setCookie(origin, cookie);
+                    cm.setCookie("http://localhost:" + port, cookie);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        cm.flush();
+                    }
+                    String present = null;
+                    try {
+                        present = cm.getCookie(origin);
+                    } catch (Throwable ignored) {
+                    }
+                    if (present != null && present.contains(sessionToken)) {
+                        break;
+                    }
+                    try {
+                        Thread.sleep(25L * (attempt + 1));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 }
             }
         } catch (Exception e) {
@@ -74,7 +101,23 @@ public final class AppLoader {
         } catch (Exception e) {
             Log.w(TAG, "default workspace mkdirs warning: " + e.getMessage());
         }
-        webView.loadUrl("http://127.0.0.1:" + port + "/");
+        String loadUrl = "http://127.0.0.1:" + port + "/";
+        if (sessionToken != null && !sessionToken.isEmpty()) {
+            loadUrl = loadUrl + "?auth_token=" + encodeAuthTokenParam(sessionToken);
+        } else {
+            Log.e(TAG, "no WebView auth credential available; loading without auth_token");
+        }
+        webView.loadUrl(loadUrl);
+    }
+
+    /**
+     * OpenCode web app expects auth_token = base64url("opencode:<password-or-session-token>").
+     * It decodes the value, takes everything after ':', and turns it into a Basic auth header.
+     */
+    static String encodeAuthTokenParam(String secret) {
+        String raw = "opencode:" + secret;
+        return Base64.encodeToString(raw.getBytes(StandardCharsets.UTF_8),
+                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
     }
 
     private static String resolveOpenCodeLocale() {

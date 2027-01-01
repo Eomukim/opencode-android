@@ -161,7 +161,18 @@ public final class CoreProcessSupervisor {
             }
             if (CoreReadyProbe.probeOnce(port, csrf)) {
                 CoreReadyProbe.warmDefaultWorkspace(port, csrf, runtime.getDefaultWorkspaceDir());
-                String sessionToken = CoreReadyProbe.mintSessionToken(port, csrf);
+                // Never publish serverUrl without a VERIFIED WebView auth credential.
+                // r2 published serverUrl even when /api/pair failed (sessionToken == null),
+                // which left the WebView with no session cookie and stuck on OpenCode's
+                // "서버에 연결" pairing screen. establishAuthSecret() verifies the credential
+                // against the authenticated /api/info route and falls back to the server
+                // password (Basic auth) if minting fails.
+                String sessionToken = CoreReadyProbe.establishAuthSecret(port, csrf);
+                if (sessionToken == null || sessionToken.isEmpty()) {
+                    CoreLogWriter.writeLine(log, "OpenCode auth credential not ready; retrying");
+                    ProcessUtils.sleep(300);
+                    continue;
+                }
                 CoreRuntimeState.sessionToken = sessionToken;
                 CoreRuntimeState.serverUrl = CoreUrl.startUrl(port);
                 CoreRuntimeState.lastError = null;
@@ -169,7 +180,8 @@ public final class CoreProcessSupervisor {
                 CoreRuntimeState.readyGeneration++;
                 Log.i(TAG, "OpenCode ready: " + CoreRuntimeState.serverUrl
                         + " (sessionAuth=" + (sessionToken != null) + ")");
-                CoreLogWriter.writeLine(log, "OpenCode ready: " + CoreRuntimeState.serverUrl);
+                CoreLogWriter.writeLine(log, "OpenCode ready: " + CoreRuntimeState.serverUrl
+                        + " (authSecret=" + (sessionToken != null) + ")");
                 return true;
             }
         }

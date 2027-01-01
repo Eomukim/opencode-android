@@ -145,7 +145,8 @@ public class MainActivity extends Activity
             }
             return;
         }
-        if (CoreRuntimeState.serverUrl != null && webViewHost != null) {
+        if (CoreRuntimeState.serverUrl != null && webViewHost != null
+                && CoreRuntimeState.sessionToken != null) {
             int generation = CoreRuntimeState.readyGeneration;
             if (!appLoaded || (loadedGeneration > 0 && generation != loadedGeneration)) {
                 appLoaded = true;
@@ -173,7 +174,8 @@ public class MainActivity extends Activity
             }
             return;
         }
-        if (CoreRuntimeState.serverUrl == null && !splash.isFatalShown()
+        if ((CoreRuntimeState.serverUrl == null || CoreRuntimeState.sessionToken == null)
+                && !splash.isFatalShown()
                 && System.currentTimeMillis() > splashDeadline) {
             splash.showFatalError("core did not start within " + (SPLASH_TIMEOUT_MS / 1000) + "s");
         }
@@ -331,7 +333,7 @@ public class MainActivity extends Activity
      */
     @Override
     public void onPageFinished(String url) {
-        Log.i(TAG, "onPageFinished " + url);
+        Log.i(TAG, "onPageFinished " + com.oc.ide.util.CoreUrl.stripUrlSecrets(url));
         WebView wv = getWebView();
         int port = androidBridge != null ? androidBridge.getEnginePort() : -1;
         if (wv != null && com.oc.ide.util.LoopbackHost.isCoreOriginUrl(url, port)) {

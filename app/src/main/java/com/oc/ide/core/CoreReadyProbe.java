@@ -109,6 +109,73 @@ public final class CoreReadyProbe {
     }
 
     /**
+     * Returns true only when the authenticated {@code GET /api/info} endpoint accepts
+     * {@code secret} (either the server password or a minted session token) as Basic auth.
+     * {@code /api/info} is NOT a public route on OpenCode v2.7.0, so HTTP 200 proves the
+     * credential is valid.
+     */
+    public static boolean verifySecret(int port, String secret) {
+        if (secret == null || secret.isEmpty()) {
+            return false;
+        }
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("http://127.0.0.1:" + port + "/api/info");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(4000);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("Authorization", basicAuthHeader(secret));
+            conn.setRequestProperty("Accept", "application/json");
+            return conn.getResponseCode() == 200;
+        } catch (Exception e) {
+            Log.w(TAG, "verifySecret failed: " + e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    /**
+     * Creates a verified WebView auth secret before the UI is shown.
+     * 1) Prefer a minted 30-day session token (POST /api/pair -> GET /auth/connect/:code)
+     *    and verify it against the authenticated /api/info route.
+     * 2) If minting fails (slow phone, pairing endpoint error, policy...), fall back to the
+     *    server password itself as the Basic-auth secret - the exact credential probeOnce()
+     *    already used. Every API request the WebView makes is then authenticated in-band
+     *    (Authorization header) and the UI never depends on CookieManager timing.
+     * Returns null only when neither credential is accepted.
+     */
+    public static String establishAuthSecret(int port, String password) {
+        if (password == null || password.isEmpty()) {
+            return null;
+        }
+        String token = mintSessionToken(port, password);
+        if (token != null && !token.isEmpty()) {
+            if (verifySecret(port, token)) {
+                return token;
+            }
+            Log.w(TAG, "minted session token was rejected by /api/info");
+        } else {
+            Log.w(TAG, "mintSessionToken returned no token; falling back to password auth");
+        }
+        if (verifySecret(port, password)) {
+            Log.i(TAG, "using server password as WebView auth secret (password mode)");
+            return password;
+        }
+        // Transient failure: retry once after a short pause before giving up this round.
+        ProcessUtils.sleep(400);
+        token = mintSessionToken(port, password);
+        if (token != null && !token.isEmpty() && verifySecret(port, token)) {
+            return token;
+        }
+        return verifySecret(port, password) ? password : null;
+    }
+
+    /**
      * Exchanges the deterministic Basic-Auth password for an HttpOnly WebView session
      * cookie token so the SolidJS UI opens immediately with zero password modal.
      */
@@ -119,8 +186,8 @@ public final class CoreReadyProbe {
             URL pairUrl = new URL("http://127.0.0.1:" + port + "/api/pair");
             pairConn = (HttpURLConnection) pairUrl.openConnection();
             pairConn.setRequestMethod("POST");
-            pairConn.setConnectTimeout(1500);
-            pairConn.setReadTimeout(2500);
+            pairConn.setConnectTimeout(3000);
+            pairConn.setReadTimeout(6000);
             pairConn.setDoOutput(true);
             if (password != null && !password.isEmpty()) {
                 pairConn.setRequestProperty("Authorization", basicAuthHeader(password));
@@ -143,8 +210,8 @@ public final class CoreReadyProbe {
             URL connectUrl = new URL("http://127.0.0.1:" + port + "/auth/connect/" + code);
             connectConn = (HttpURLConnection) connectUrl.openConnection();
             connectConn.setRequestMethod("GET");
-            connectConn.setConnectTimeout(1500);
-            connectConn.setReadTimeout(2500);
+            connectConn.setConnectTimeout(3000);
+            connectConn.setReadTimeout(6000);
             connectConn.setInstanceFollowRedirects(false);
             connectConn.setRequestProperty("Accept", "application/json");
             int codeStatus = connectConn.getResponseCode();
